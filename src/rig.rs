@@ -1,0 +1,1 @@
+//! rig module (scaffold).
