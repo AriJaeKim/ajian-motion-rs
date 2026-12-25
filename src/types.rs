@@ -114,10 +114,55 @@ impl JointId {
     }
 }
 
+/// Default humanoid standing hip height above the ground plane (`y = 0`) in metres,
+/// matching [`crate::rig::RestRig::default`]'s `Hips` offset `(0.0, 0.910, 0.0)`.
+pub const DEFAULT_HIPS_Y_M: f32 = 0.910;
+
+/// Strictly topological parent-before-child traversal order over all [`JointId::COUNT`]
+/// joints.
+///
+/// Note that [`JointId::UpperChest`] has discriminant `21` while its children (`Neck`,
+/// `LeftShoulder`, `RightShoulder`) have lower discriminants; kinematic passes must
+/// iterate in this order rather than [`JointId::ALL`] to avoid stale-parent bugs.
+pub const TOPOLOGICAL_ORDER: [JointId; JointId::COUNT] = [
+    JointId::Hips,
+    JointId::Spine,
+    JointId::Chest,
+    JointId::UpperChest,
+    JointId::Neck,
+    JointId::Head,
+    JointId::LeftShoulder,
+    JointId::LeftUpperArm,
+    JointId::LeftLowerArm,
+    JointId::LeftHand,
+    JointId::RightShoulder,
+    JointId::RightUpperArm,
+    JointId::RightLowerArm,
+    JointId::RightHand,
+    JointId::LeftUpperLeg,
+    JointId::LeftLowerLeg,
+    JointId::LeftFoot,
+    JointId::LeftToe,
+    JointId::RightUpperLeg,
+    JointId::RightLowerLeg,
+    JointId::RightFoot,
+    JointId::RightToe,
+];
+
 /// Zero-allocation stack-allocated humanoid pose at a single instant.
+///
+/// # Root Position Convention
+/// [`Pose::root_pos`] is the **absolute hip (`JointId::Hips`) world position in metres**
+/// in Ajian coordinates (`+X` actor right, `+Y` up, `+Z` forward).
+///
+/// In the canonical standing rest pose ([`Pose::default`]), `root_pos` equals
+/// `(0.0, 0.910, 0.0)` (`RestRig::default().offset(JointId::Hips)` / [`DEFAULT_HIPS_Y_M`])
+/// and all local joint rotations are [`Quat::IDENTITY`]. Every evaluator (`gait`, `gestures`,
+/// `compose`), kinematics solver (`rig::forward_kinematics`), retargeter (`retarget`), and
+/// exporter (`bvh`) uses this single absolute-world convention.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Pose {
-    /// Root (hips) world/local translation in metres (+Y up).
+    /// Absolute hip (`JointId::Hips`) world position in metres (`+Y` up; standing rest = `(0.0, 0.910, 0.0)`).
     pub root_pos: Vec3,
     /// Per-joint local rotations indexed by `JointId as usize`.
     pub rotations: [Quat; JointId::COUNT],
@@ -126,7 +171,7 @@ pub struct Pose {
 impl Default for Pose {
     fn default() -> Self {
         Self {
-            root_pos: Vec3::ZERO,
+            root_pos: Vec3::new(0.0, DEFAULT_HIPS_Y_M, 0.0),
             rotations: [Quat::IDENTITY; JointId::COUNT],
         }
     }

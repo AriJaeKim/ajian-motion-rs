@@ -101,30 +101,7 @@ impl fmt::Display for BvhExportError {
 impl Error for BvhExportError {}
 
 /// Canonical depth-first BVH hierarchy traversal order starting at [`JointId::Hips`].
-pub const BVH_JOINT_ORDER: [JointId; JointId::COUNT] = [
-    JointId::Hips,
-    JointId::Spine,
-    JointId::Chest,
-    JointId::UpperChest,
-    JointId::Neck,
-    JointId::Head,
-    JointId::LeftShoulder,
-    JointId::LeftUpperArm,
-    JointId::LeftLowerArm,
-    JointId::LeftHand,
-    JointId::RightShoulder,
-    JointId::RightUpperArm,
-    JointId::RightLowerArm,
-    JointId::RightHand,
-    JointId::LeftUpperLeg,
-    JointId::LeftLowerLeg,
-    JointId::LeftFoot,
-    JointId::LeftToe,
-    JointId::RightUpperLeg,
-    JointId::RightLowerLeg,
-    JointId::RightFoot,
-    JointId::RightToe,
-];
+pub const BVH_JOINT_ORDER: [JointId; JointId::COUNT] = crate::types::TOPOLOGICAL_ORDER;
 
 /// Returns the deterministic depth-first joint order used in the BVH `HIERARCHY`
 /// and `MOTION` columns.

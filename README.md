@@ -1,6 +1,6 @@
 # ajian-motion-rs
 
-Clean-room Rust port of the MIT-licensed procedural humanoid motion engine from [Ajian-Motion/ajian-motion](https://github.com/Ajian-Motion/ajian-motion).
+Rust port of Ajian Motion's MIT procedural humanoid motion engine from [Ajian-Motion/ajian-motion](https://github.com/Ajian-Motion/ajian-motion).
 
 ## Scope & License Boundary
 

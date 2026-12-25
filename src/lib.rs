@@ -1,5 +1,5 @@
-//! Clean-room, zero-allocation Rust port of Ajian Motion's MIT procedural
-//! humanoid motion engine.
+//! Zero-allocation Rust port of Ajian Motion's MIT procedural humanoid motion
+//! engine.
 
 pub mod balance;
 pub mod bvh;
@@ -10,4 +10,4 @@ pub mod retarget;
 pub mod rig;
 pub mod types;
 
-pub use types::{JointId, Pose};
+pub use types::{DEFAULT_HIPS_Y_M, JointId, Pose, TOPOLOGICAL_ORDER};

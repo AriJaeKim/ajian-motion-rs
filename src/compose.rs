@@ -1,20 +1,35 @@
 //! Portable scene composer & zero-allocation single-time pose evaluator.
 //!
-//! Clean-room Rust port of Ajian Motion's MIT `movement/compose.py` timed motor
+//! Rust port of Ajian Motion's MIT `movement/compose.py` timed motor
 //! envelope composer (+X actor right, +Y up, +Z forward, metres).
 //!
 //! Key improvements over the periodic reference batch compiler:
-//! - Strictly **zero-allocation** single-time evaluation via [`evaluate_pose`].
+//! - Strictly **zero-allocation** single-time evaluation via [`evaluate_pose`] and
+//!   [`ValidatedScene::evaluate_pose`].
 //! - **One-shot non-wrapping** hip ceiling smoothing and walk travel/phase
 //!   filtering (clamped to `[0, duration]` instead of periodic wrap-around, so
 //!   events near the end of a clip never bleed into `t = 0` or vice versa).
-//! - Exact agreement between [`evaluate_pose`] and [`compile_clip`].
+//! - Exact agreement between [`evaluate_pose`], [`ValidatedScene::evaluate_pose`],
+//!   and [`compile_clip`].
 
+use crate::gestures::{orient_deg, smootherstep, world_to_local};
+use crate::rig::{RestRig, safe_normalize_quat};
 use crate::types::{JointId, Pose};
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::{PI, TAU};
 use std::fmt;
+
+/// Maximum supported frames per second for [`compile_clip`] (`1..=1000`).
+pub const MAX_CLIP_FPS: u32 = 1000;
+
+/// Maximum number of timed events permitted in a single [`Scene`].
+pub const MAX_SCENE_EVENTS: usize = 256;
+
+/// Relaxed idle standing hip height in metres used by `compose.py` (`0.904 m`, 6 mm
+/// below [`RestRig::DEFAULT_HIPS_Y_M`] = `0.910 m` for a subtle unlocked-knee stance,
+/// while leg IK keeps both ankles planted at `REST_SOLE_Y_M = 0.075 m`).
+const COMPOSE_IDLE_HIP_HEIGHT_M: f32 = RestRig::DEFAULT_HIPS_Y_M - 0.006;
 
 /// Portable rest skeleton geometry constants (matching Ajian Motion MIT `movement/neutral.py`).
 const REST_SOLE_Y_M: f32 = 0.075;
@@ -27,7 +42,7 @@ const REST_LOWER_ARM_RIGHT: Vec3 = Vec3::new(0.130, -0.155, 0.002);
 
 /// Reference 60 Hz sample spacing used for the local one-shot hip smoother stencil.
 const HIP_SMOOTH_DT_S: f32 = 1.0 / 60.0;
-/// Half-width of the 11-tap Gaussian kernel (`sigma = 1.45` frames at 60 Hz).
+/// Half-width of the 11-tap Gaussian kernel (`k = -5..=5`, `sigma = 1.45` frames at 60 Hz).
 const HIP_KERNEL_RADIUS: usize = 5;
 const HIP_KERNEL_LEN: usize = 2 * HIP_KERNEL_RADIUS + 1;
 /// 3 smoothing passes require `3 * HIP_KERNEL_RADIUS = 15` raw samples on each side (31 total).
@@ -35,42 +50,44 @@ const HIP_STENCIL_PASSES: usize = 3;
 const HIP_STENCIL_RADIUS: usize = HIP_STENCIL_PASSES * HIP_KERNEL_RADIUS;
 const HIP_STENCIL_LEN: usize = 2 * HIP_STENCIL_RADIUS + 1;
 
-/// Precomputed normalized 11-tap Gaussian weights for `sigma = 1.45` frames.
+/// Precomputed normalized 11-tap point-sampled Gaussian weights
+/// `w[k] = exp(-0.5 * (k / 1.45)^2) / Z` for `k = -5..=5` (`sigma = 1.45` frames, sum = `1.0`).
 const HIP_GAUSS_WEIGHTS: [f32; HIP_KERNEL_LEN] = [
-    0.000729094,
-    0.006127319,
-    0.03200926,
-    0.10396608,
-    0.20996842,
-    0.29439965,
-    0.20996842,
-    0.10396608,
-    0.03200926,
-    0.006127319,
-    0.000729094,
+    0.000_720_406,
+    0.006_124_943,
+    0.032_364_245,
+    0.106_284_017,
+    0.216_924_92,
+    0.275_162_94,
+    0.216_924_92,
+    0.106_284_017,
+    0.032_364_245,
+    0.006_124_943,
+    0.000_720_406,
 ];
 
-/// Fixed 17-tap Gaussian quadrature weights (`k = -8..=8`, step `0.4 * sigma`, covering `±3.2σ`).
+/// Fixed 17-tap normalized Gaussian quadrature weights (`k = -8..=8`, step `0.4 * sigma`,
+/// covering `±3.2σ`, `w[k] = exp(-0.5 * (0.4 * k)^2) / Z`, sum = `1.0`).
 const WALK_GAUSS_RADIUS: i32 = 8;
 const WALK_GAUSS_STEP_SIGMA: f32 = 0.4;
 const WALK_GAUSS_WEIGHTS: [f32; 17] = [
-    0.0009561569,
-    0.0031797652,
-    0.009009098,
-    0.021749217,
-    0.04474351,
-    0.07843652,
-    0.11716092,
-    0.14912304,
-    0.16168356,
-    0.14912304,
-    0.11716092,
-    0.07843652,
-    0.04474351,
-    0.021749217,
-    0.009009098,
-    0.0031797652,
-    0.0009561569,
+    0.000_954_227_1,
+    0.003_168_145_5,
+    0.008_963_371,
+    0.021_609_789,
+    0.044_395_868,
+    0.077_722_624,
+    0.115_948_53,
+    0.147_399_47,
+    0.159_675_94,
+    0.147_399_47,
+    0.115_948_53,
+    0.077_722_624,
+    0.044_395_868,
+    0.021_609_789,
+    0.008_963_371,
+    0.003_168_145_5,
+    0.000_954_227_1,
 ];
 
 /// Actor-perspective side selector (`left` or `right`).
@@ -221,6 +238,10 @@ pub enum ComposeError {
         seconds: f32,
     },
     EmptyEvents,
+    TooManyEvents {
+        count: usize,
+        max: usize,
+    },
     InvalidEvent {
         index: usize,
         reason: &'static str,
@@ -259,6 +280,9 @@ impl fmt::Display for ComposeError {
                 )
             }
             Self::EmptyEvents => write!(f, "scene must contain at least one event"),
+            Self::TooManyEvents { count, max } => {
+                write!(f, "scene contains {count} events, exceeding limit of {max}")
+            }
             Self::InvalidEvent { index, reason } => {
                 write!(f, "invalid event[{index}]: {reason}")
             }
@@ -294,7 +318,9 @@ impl fmt::Display for ComposeError {
                 f,
                 "overlapping motions exceed range on {channel}: {value:.4} > {max:.4}"
             ),
-            Self::InvalidFps(fps) => write!(f, "fps must be >= 1, got {fps}"),
+            Self::InvalidFps(fps) => {
+                write!(f, "fps must be within 1..={MAX_CLIP_FPS}, got {fps}")
+            }
             Self::NonFiniteTime => write!(f, "evaluation time t_s must be finite"),
             Self::NonFiniteOutput => write!(f, "composer produced a non-finite pose channel"),
             Self::Json(msg) => write!(f, "scene JSON error: {msg}"),
@@ -331,8 +357,8 @@ pub fn blend_pose(base: &Pose, overlay: &Pose, weight: f32) -> Pose {
         rotations: [Quat::IDENTITY; JointId::COUNT],
     };
     for i in 0..JointId::COUNT {
-        let a = normalize_or_identity(base.rotations[i]);
-        let b = normalize_or_identity(overlay.rotations[i]);
+        let a = safe_normalize_quat(base.rotations[i]);
+        let b = safe_normalize_quat(overlay.rotations[i]);
         out.rotations[i] = a.slerp(b, w).normalize();
     }
     out
@@ -361,6 +387,12 @@ pub fn validate_scene(scene: &Scene) -> Result<(), ComposeError> {
     }
     if scene.events.is_empty() {
         return Err(ComposeError::EmptyEvents);
+    }
+    if scene.events.len() > MAX_SCENE_EVENTS {
+        return Err(ComposeError::TooManyEvents {
+            count: scene.events.len(),
+            max: MAX_SCENE_EVENTS,
+        });
     }
 
     let duration = scene.seconds;
@@ -533,12 +565,60 @@ pub fn validate_scene(scene: &Scene) -> Result<(), ComposeError> {
     Ok(())
 }
 
+/// A pre-validated [`Scene`] with cached walk parameters for repeated,
+/// zero-allocation per-frame pose evaluation without re-running [`validate_scene`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValidatedScene {
+    scene: Scene,
+    walk: Option<WalkParams>,
+}
+
+impl ValidatedScene {
+    /// Validates `scene` once and caches its walk parameters for fast per-frame evaluation.
+    pub fn new(scene: Scene) -> Result<Self, ComposeError> {
+        validate_scene(&scene)?;
+        let walk = extract_walk_params(&scene);
+        Ok(Self { scene, walk })
+    }
+
+    /// Parses and validates a portable scene JSON document directly into a [`ValidatedScene`].
+    pub fn from_json(json: &str) -> Result<Self, ComposeError> {
+        Self::new(Scene::from_json(json)?)
+    }
+
+    /// Returns a reference to the underlying validated [`Scene`].
+    #[inline]
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// Evaluates the pose at `t_s` seconds (zero-allocation, skips re-validation).
+    ///
+    /// Finite timestamps are clamped to `[0.0, self.scene().seconds]`; non-finite
+    /// timestamps fall back safely to `0.0`.
+    pub fn evaluate_pose(&self, t_s: f32) -> Pose {
+        let t = if t_s.is_finite() { t_s } else { 0.0 };
+        evaluate_pose_validated(&self.scene, self.walk, t).unwrap_or_default()
+    }
+
+    /// Compiles a fixed-rate [`Clip`] (`fps` in `1..=MAX_CLIP_FPS`) without re-validating.
+    pub fn compile_clip(&self, fps: u32) -> Result<Clip, ComposeError> {
+        if fps == 0 || fps > MAX_CLIP_FPS {
+            return Err(ComposeError::InvalidFps(fps));
+        }
+        compile_clip_validated(&self.scene, self.walk, fps)
+    }
+}
+
 /// Zero-allocation single-time pose evaluator for a [`Scene`].
 ///
 /// Validates `scene`, clamps finite `t_s` to `[0.0, scene.seconds]`, applies
 /// **one-shot non-wrapping** hip ceiling smoothing (never wrapping start/end
 /// boundaries), solves grounded 2-bone leg IK and coordinated upper-body/arm
 /// overlays, and returns the exact local-space [`Pose`].
+///
+/// For repeated per-frame sampling of the same scene, prefer [`ValidatedScene::new`]
+/// followed by [`ValidatedScene::evaluate_pose`].
 pub fn evaluate_pose(scene: &Scene, t_s: f32) -> Result<Pose, ComposeError> {
     if !t_s.is_finite() {
         return Err(ComposeError::NonFiniteTime);
@@ -550,12 +630,22 @@ pub fn evaluate_pose(scene: &Scene, t_s: f32) -> Result<Pose, ComposeError> {
 
 /// Compiles a full fixed-rate [`Clip`] by sampling [`evaluate_pose`] at equally
 /// spaced timestamps across `[0.0, scene.seconds]` (inclusive of both endpoints).
+///
+/// `fps` must be in `1..=MAX_CLIP_FPS` (`1..=1000`).
 pub fn compile_clip(scene: &Scene, fps: u32) -> Result<Clip, ComposeError> {
-    if fps == 0 {
+    if fps == 0 || fps > MAX_CLIP_FPS {
         return Err(ComposeError::InvalidFps(fps));
     }
     validate_scene(scene)?;
     let walk_params = extract_walk_params(scene);
+    compile_clip_validated(scene, walk_params, fps)
+}
+
+fn compile_clip_validated(
+    scene: &Scene,
+    walk_params: Option<WalkParams>,
+    fps: u32,
+) -> Result<Clip, ComposeError> {
     let intervals = ((scene.seconds as f64) * (fps as f64)).round().max(1.0) as usize;
     let frame_count = intervals + 1;
     let mut poses = Vec::with_capacity(frame_count);
@@ -577,7 +667,7 @@ pub fn compile_clip(scene: &Scene, fps: u32) -> Result<Clip, ComposeError> {
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct WalkParams {
     at: f32,
     dt: f32,
@@ -764,7 +854,9 @@ fn eval_body_kinematics(
 
     let root_pos = Vec3::new(
         0.001 + 0.003 * sway + ch.shift + wi.load,
-        0.904 + 0.0016 * breath - 0.021 * wi.move_env + wi.bob - ch.depth - 0.00033 * ch.bow,
+        COMPOSE_IDLE_HIP_HEIGHT_M + 0.0016 * breath - 0.021 * wi.move_env + wi.bob
+            - ch.depth
+            - 0.00033 * ch.bow,
         wi.travel - 0.011 - 0.0026 * ch.bow - 0.27 * ch.depth,
     );
 
@@ -885,7 +977,7 @@ fn sample_event_channels(scene: &Scene, t: f32) -> EventChannels {
     ch
 }
 
-/// Evaluates unsmoothed walk foot Z positions and leg phase at time `t`.
+/// Evaluates unsmoothed walk foot positions, lateral load shift, and vertical bob at time `t`.
 #[inline]
 fn raw_walk_step_state(wp: &WalkParams, t: f32) -> (f32, f32, f32, f32, f32, f32, f32, f32) {
     let mut foot_l_x = -0.091_f32;
@@ -895,7 +987,6 @@ fn raw_walk_step_state(wp: &WalkParams, t: f32) -> (f32, f32, f32, f32, f32, f32
     let mut gap_l = 0.0_f32;
     let mut gap_r = 0.0_f32;
     let mut load = 0.0_f32;
-    let mut phase = 0.0_f32;
     let mut bob = 0.0_f32;
 
     let mut prev_l = 0.0_f32;
@@ -936,20 +1027,12 @@ fn raw_walk_step_state(wp: &WalkParams, t: f32) -> (f32, f32, f32, f32, f32, f32
             * 0.046
             * (smootherstep(t, beg - 0.24, beg + 0.30 * wp.dt)
                 - smootherstep(t, stop - 0.22, stop + 0.12));
-        let prior_dest = if i < 2 {
-            0.0
-        } else {
-            ((i - 1) as f32) * wp.stride
-        };
-        phase += s * (dest - prior_dest) * progress;
         bob += 0.016 * pulse;
     }
 
-    let mid_z = 0.5 * (foot_l_z + foot_r_z);
     (
         foot_l_x, foot_r_x, foot_l_z, foot_r_z, gap_l, gap_r, load, bob,
     )
-        .pipe_unused(mid_z, phase)
 }
 
 #[inline]
@@ -1305,50 +1388,10 @@ const fn is_allowed_rotate_joint(joint: JointId) -> bool {
 }
 
 #[inline]
-fn smootherstep(t: f32, a: f32, b: f32) -> f32 {
-    let span = b - a;
-    if span.abs() < 1e-12 {
-        return if t >= b { 1.0 } else { 0.0 };
-    }
-    let u = ((t - a) / span).clamp(0.0, 1.0);
-    u * u * u * (10.0 + u * (-15.0 + 6.0 * u))
-}
-
-#[inline]
 fn gate(t: f32, at: f32, end: f32, lag: f32, f: f32) -> f32 {
     let span = end - at;
     smootherstep(t, at + lag * span, at + (f + lag) * span)
         - smootherstep(t, end - (f - lag) * span, end + lag * span)
-}
-
-#[inline]
-fn orient_deg(pitch_x: f32, yaw_y: f32, roll_z: f32) -> Quat {
-    (Quat::from_rotation_y(yaw_y.to_radians())
-        * Quat::from_rotation_x(pitch_x.to_radians())
-        * Quat::from_rotation_z(roll_z.to_radians()))
-    .normalize()
-}
-
-#[inline]
-fn normalize_or_identity(q: Quat) -> Quat {
-    if q.is_finite() && q.length_squared() > 1e-12 {
-        q.normalize()
-    } else {
-        Quat::IDENTITY
-    }
-}
-
-#[inline]
-fn world_to_local(world: &[Quat; JointId::COUNT]) -> [Quat; JointId::COUNT] {
-    let mut local = [Quat::IDENTITY; JointId::COUNT];
-    for joint in JointId::ALL {
-        let idx = joint as usize;
-        local[idx] = match joint.parent() {
-            None => world[idx].normalize(),
-            Some(parent) => (world[parent as usize].conjugate() * world[idx]).normalize(),
-        };
-    }
-    local
 }
 
 #[inline]
@@ -1369,18 +1412,6 @@ fn check_range(
         });
     }
     Ok(())
-}
-
-/// Internal helper trait purely to keep `raw_walk_step_state` tidy without clippy noise.
-trait PipeUnused {
-    fn pipe_unused(self, _mid_z: f32, _phase: f32) -> Self;
-}
-
-impl PipeUnused for (f32, f32, f32, f32, f32, f32, f32, f32) {
-    #[inline]
-    fn pipe_unused(self, _mid_z: f32, _phase: f32) -> Self {
-        self
-    }
 }
 
 // Serde defaults matching `movement/compose.py`.
@@ -1459,7 +1490,7 @@ mod rotate_joint_serde {
     fn joint_to_sparse_id(joint: JointId) -> Option<u16> {
         match joint {
             JointId::Spine => Some(2),
-            JointId::Chest | JointId::UpperChest => Some(3),
+            JointId::Chest => Some(3),
             JointId::Neck => Some(4),
             JointId::Head => Some(5),
             JointId::LeftShoulder => Some(6),
@@ -1778,13 +1809,106 @@ mod tests {
             })
         ));
 
-        // Non-finite time rejected.
+        // Non-finite time and out-of-range fps rejected.
         let valid = Scene::from_json(greeting_scene_json()).unwrap();
         assert_eq!(
             evaluate_pose(&valid, f32::NAN),
             Err(ComposeError::NonFiniteTime)
         );
         assert_eq!(compile_clip(&valid, 0), Err(ComposeError::InvalidFps(0)));
+        assert_eq!(
+            compile_clip(&valid, MAX_CLIP_FPS + 1),
+            Err(ComposeError::InvalidFps(MAX_CLIP_FPS + 1))
+        );
+
+        // Excess events (> MAX_SCENE_EVENTS) rejected cleanly.
+        let too_many = Scene {
+            label: "TooMany".into(),
+            seconds: 10.0,
+            events: (0..=MAX_SCENE_EVENTS)
+                .map(|_| MotionEvent {
+                    at: 0.2,
+                    duration: 1.0,
+                    kind: EventKind::Nod {
+                        amount: 5.0,
+                        cycles: 1,
+                    },
+                })
+                .collect(),
+        };
+        assert_eq!(
+            validate_scene(&too_many),
+            Err(ComposeError::TooManyEvents {
+                count: MAX_SCENE_EVENTS + 1,
+                max: MAX_SCENE_EVENTS,
+            })
+        );
+    }
+
+    #[test]
+    fn validated_scene_matches_evaluate_pose_and_upper_chest_roundtrips_by_name() {
+        let scene = Scene {
+            label: "UpperChestTest".into(),
+            seconds: 3.0,
+            events: vec![MotionEvent {
+                at: 0.3,
+                duration: 1.5,
+                kind: EventKind::Rotate {
+                    joint: JointId::UpperChest,
+                    xyz: [8.0, -12.0, 4.0],
+                },
+            }],
+        };
+
+        let json = scene.to_json().expect("serialize UpperChest scene");
+        assert!(
+            json.contains("\"upper_chest\""),
+            "UpperChest must serialize by name, got:\n{json}"
+        );
+        let parsed = Scene::from_json(&json).expect("round-trip UpperChest scene");
+        assert_eq!(parsed, scene);
+
+        let validated = ValidatedScene::new(parsed.clone()).expect("validate scene");
+        for t in [0.0_f32, 0.5, 1.05, 2.0, 3.0] {
+            let a = validated.evaluate_pose(t);
+            let b = evaluate_pose(&parsed, t).unwrap();
+            assert_eq!(a, b);
+        }
+        assert_eq!(
+            validated.evaluate_pose(f32::NAN),
+            validated.evaluate_pose(0.0)
+        );
+        assert_eq!(
+            validated.compile_clip(MAX_CLIP_FPS + 1),
+            Err(ComposeError::InvalidFps(MAX_CLIP_FPS + 1))
+        );
+    }
+
+    #[test]
+    fn gaussian_kernels_are_normalized_and_symmetric() {
+        let hip_sum: f32 = HIP_GAUSS_WEIGHTS.iter().sum();
+        assert!(
+            (hip_sum - 1.0).abs() < 1e-6,
+            "HIP_GAUSS_WEIGHTS sum must be 1.0, got {hip_sum}"
+        );
+        for i in 0..HIP_KERNEL_RADIUS {
+            assert!(
+                (HIP_GAUSS_WEIGHTS[i] - HIP_GAUSS_WEIGHTS[HIP_KERNEL_LEN - 1 - i]).abs() < 1e-7
+            );
+        }
+
+        let walk_sum: f32 = WALK_GAUSS_WEIGHTS.iter().sum();
+        assert!(
+            (walk_sum - 1.0).abs() < 1e-6,
+            "WALK_GAUSS_WEIGHTS sum must be 1.0, got {walk_sum}"
+        );
+        for i in 0..(WALK_GAUSS_RADIUS as usize) {
+            assert!(
+                (WALK_GAUSS_WEIGHTS[i] - WALK_GAUSS_WEIGHTS[WALK_GAUSS_WEIGHTS.len() - 1 - i])
+                    .abs()
+                    < 1e-7
+            );
+        }
     }
 
     #[test]

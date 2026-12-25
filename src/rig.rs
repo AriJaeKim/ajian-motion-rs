@@ -9,41 +9,11 @@ use core::f32::consts::PI;
 use glam::{EulerRot, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::types::{JointId, Pose};
-
-/// Strictly topological traversal order over all [`JointId::COUNT`] joints such that
-/// every joint's parent is guaranteed to appear earlier in the slice than the joint itself.
-///
-/// Note that [`JointId::UpperChest`] has discriminant `21` while its children (`Neck`,
-/// `LeftShoulder`, `RightShoulder`) have lower discriminants; iterating in this order
-/// prevents stale-parent bugs during forward kinematics.
-pub const TOPOLOGICAL_ORDER: [JointId; JointId::COUNT] = [
-    JointId::Hips,
-    JointId::Spine,
-    JointId::Chest,
-    JointId::UpperChest,
-    JointId::Neck,
-    JointId::Head,
-    JointId::LeftShoulder,
-    JointId::LeftUpperArm,
-    JointId::LeftLowerArm,
-    JointId::LeftHand,
-    JointId::RightShoulder,
-    JointId::RightUpperArm,
-    JointId::RightLowerArm,
-    JointId::RightHand,
-    JointId::LeftUpperLeg,
-    JointId::LeftLowerLeg,
-    JointId::LeftFoot,
-    JointId::LeftToe,
-    JointId::RightUpperLeg,
-    JointId::RightLowerLeg,
-    JointId::RightFoot,
-    JointId::RightToe,
-];
+pub use crate::types::TOPOLOGICAL_ORDER;
+use crate::types::{DEFAULT_HIPS_Y_M, JointId, Pose};
 
 /// Default humanoid standing hip height above the ground plane (`y = 0`) in metres.
-pub const DEFAULT_HIPS_HEIGHT_M: f32 = 0.910;
+pub const DEFAULT_HIPS_HEIGHT_M: f32 = DEFAULT_HIPS_Y_M;
 
 /// Default humanoid rest-pose ankle height above the ground plane (`y = 0`) in metres.
 pub const DEFAULT_ANKLE_HEIGHT_M: f32 = 0.075;
@@ -101,6 +71,10 @@ impl Default for RestRig {
 }
 
 impl RestRig {
+    /// Default standing hip world Y height in metres (`0.910 m`), matching
+    /// `RestRig::default().offset(JointId::Hips).y` and [`Pose::default`].
+    pub const DEFAULT_HIPS_Y_M: f32 = DEFAULT_HIPS_Y_M;
+
     /// Returns a uniformly scaled copy of the default humanoid rig.
     ///
     /// Non-finite or non-positive scales fall back to `1.0`.
@@ -136,10 +110,15 @@ impl RestRig {
         self.bone_length(JointId::LeftLowerLeg) + self.bone_length(JointId::LeftFoot)
     }
 
-    /// Returns world-space joint positions for the neutral rest pose ([`Pose::default`]).
+    /// Returns world-space joint positions for the neutral rest pose of this rig
+    /// (`root_pos = self.offset(JointId::Hips)`, identity rotations).
     #[inline]
     pub fn rest_positions(&self) -> [Vec3; JointId::COUNT] {
-        forward_kinematics(self, &Pose::default()).0
+        let rest_pose = Pose {
+            root_pos: self.offset(JointId::Hips),
+            rotations: [Quat::IDENTITY; JointId::COUNT],
+        };
+        forward_kinematics(self, &rest_pose).0
     }
 }
 
@@ -155,9 +134,11 @@ pub fn safe_normalize_quat(q: Quat) -> Quat {
 
 /// Computes zero-allocation world-space joint positions and orientations for `pose` on `rig`.
 ///
-/// `pose.root_pos` is interpreted as the root translation offset relative to
-/// `rig.offset(JointId::Hips)` so that [`Pose::default`] evaluates directly to the
-/// standing rest pose with feet grounded above `y = 0`.
+/// `pose.root_pos` is the **absolute world-space hip position** in metres (`+Y` up), so
+/// `world_pos[JointId::Hips] = pose.root_pos` directly (falling back to
+/// `rig.offset(JointId::Hips)` only if `pose.root_pos` is non-finite). On
+/// [`RestRig::default`], [`Pose::default`] (`root_pos = (0.0, 0.910, 0.0)`) evaluates
+/// directly to the standing rest pose with ankles at `0.075 m` and toes at `0.025 m`.
 pub fn forward_kinematics(
     rig: &RestRig,
     pose: &Pose,
@@ -165,10 +146,10 @@ pub fn forward_kinematics(
     let mut world_pos = [Vec3::ZERO; JointId::COUNT];
     let mut world_rot = [Quat::IDENTITY; JointId::COUNT];
 
-    let root_delta = if pose.root_pos.is_finite() {
+    let root_pos = if pose.root_pos.is_finite() {
         pose.root_pos
     } else {
-        Vec3::ZERO
+        rig.offsets[JointId::Hips as usize]
     };
 
     for &joint in &TOPOLOGICAL_ORDER {
@@ -177,7 +158,7 @@ pub fn forward_kinematics(
 
         match joint.parent() {
             None => {
-                world_pos[idx] = rig.offsets[idx] + root_delta;
+                world_pos[idx] = root_pos;
                 world_rot[idx] = local_rot;
             }
             Some(parent) => {
@@ -390,7 +371,7 @@ mod tests {
     fn fk_preserves_all_bone_lengths_under_arbitrary_rotations() {
         let rig = RestRig::default();
         let mut pose = Pose {
-            root_pos: Vec3::new(0.25, -0.05, 1.3),
+            root_pos: Vec3::new(0.25, DEFAULT_HIPS_HEIGHT_M - 0.05, 1.3),
             rotations: [Quat::IDENTITY; JointId::COUNT],
         };
         for (i, &j) in JointId::ALL.iter().enumerate() {

@@ -1,8 +1,10 @@
-//! Clean-room VRM 1.0 humanoid pose retargeter for `ajian-motion`.
+//! VRM 1.0 humanoid pose retargeter for `ajian-motion` (Rust port of Ajian Motion's
+//! MIT procedural humanoid motion engine).
 //!
-//! Maps procedural [`Pose`] frames from a canonical Ajian humanoid rig onto any
-//! target VRM 1.0 humanoid skeleton (T-pose, A-pose, normalized or unnormalized
-//! rest frames, with or without optional finger bones):
+//! Maps procedural [`Pose`] frames from a canonical Ajian humanoid rig (defaulting to
+//! [`crate::rig::RestRig::default`]'s A-pose rest skeleton) onto any target VRM 1.0
+//! humanoid skeleton (T-pose, A-pose, normalized or unnormalized rest frames, with or
+//! without optional finger bones):
 //!
 //! - Limb segments (`UpperArm`, `LowerArm`, `UpperLeg`, `LowerLeg`) use rest-pose
 //!   delta alignment `D_src * aim_safe(u_target, u_source)` so arbitrary T-pose /
@@ -19,37 +21,9 @@
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::rig::{RestRig, align_vectors, safe_normalize_quat};
+pub use crate::types::TOPOLOGICAL_ORDER;
 use crate::types::{JointId, Pose};
-
-/// Topological parent-before-child order over all 22 canonical joints.
-///
-/// Note that [`JointId::UpperChest`] has enum discriminant 21 while being the
-/// parent of `Neck`, `LeftShoulder`, and `RightShoulder`, so kinematic passes
-/// must iterate in this order rather than `JointId::ALL`.
-pub const TOPOLOGICAL_ORDER: [JointId; JointId::COUNT] = [
-    JointId::Hips,
-    JointId::Spine,
-    JointId::Chest,
-    JointId::UpperChest,
-    JointId::Neck,
-    JointId::Head,
-    JointId::LeftShoulder,
-    JointId::LeftUpperArm,
-    JointId::LeftLowerArm,
-    JointId::LeftHand,
-    JointId::RightShoulder,
-    JointId::RightUpperArm,
-    JointId::RightLowerArm,
-    JointId::RightHand,
-    JointId::LeftUpperLeg,
-    JointId::LeftLowerLeg,
-    JointId::LeftFoot,
-    JointId::LeftToe,
-    JointId::RightUpperLeg,
-    JointId::RightLowerLeg,
-    JointId::RightFoot,
-    JointId::RightToe,
-];
 
 /// Optional rest-pose world positions of the three palm-defining proximal finger
 /// joints for one hand (all optional under VRM 1.0).
@@ -137,6 +111,19 @@ impl TargetRig {
         self
     }
 
+    /// Constructs a target rig matching an Ajian [`RestRig`] (A-pose) with matching
+    /// aligned proximal finger rest positions.
+    pub fn from_rest_rig(rig: &RestRig) -> Self {
+        let rest_positions = rig.rest_positions();
+        let (left_fingers, right_fingers) = canonical_rest_rig_fingers(&rest_positions);
+        Self {
+            rest_positions,
+            rest_rotations: [Quat::IDENTITY; JointId::COUNT],
+            left_fingers,
+            right_fingers,
+        }
+    }
+
     /// Canonical Ajian / VRM 1.0 T-pose rig with complete finger rest positions.
     pub fn canonical_t_pose() -> Self {
         let rest_positions = canonical_t_pose_positions();
@@ -207,7 +194,7 @@ impl TargetRig {
         let mut world = [Quat::IDENTITY; JointId::COUNT];
         for joint in TOPOLOGICAL_ORDER {
             let idx = joint as usize;
-            let local = sanitize_quat(self.rest_rotations[idx]);
+            let local = safe_normalize_quat(self.rest_rotations[idx]);
             world[idx] = match joint.parent() {
                 Some(parent) => (world[parent as usize] * local).normalize(),
                 None => local,
@@ -220,7 +207,7 @@ impl TargetRig {
 /// Configuration options for humanoid pose retargeting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RetargetOptions {
-    /// Rest-pose world positions of the source rig (defaults to canonical T-pose).
+    /// Rest-pose world positions of the source rig (defaults to [`RestRig::default`] A-pose).
     pub source_rest_positions: [Vec3; JointId::COUNT],
     /// Source rig left-hand proximal finger rest positions.
     pub source_left_fingers: HandFingerPositions,
@@ -238,6 +225,24 @@ pub struct RetargetOptions {
 
 impl Default for RetargetOptions {
     fn default() -> Self {
+        let source_rest_positions = RestRig::default().rest_positions();
+        let (source_left_fingers, source_right_fingers) =
+            canonical_rest_rig_fingers(&source_rest_positions);
+        Self {
+            source_rest_positions,
+            source_left_fingers,
+            source_right_fingers,
+            scale_root_translation: true,
+            align_limb_rest_pose: true,
+            align_hand_palm_basis: true,
+        }
+    }
+}
+
+impl RetargetOptions {
+    /// Returns [`RetargetOptions`] configured for a canonical T-pose source rig
+    /// (for callers retargeting from an external T-pose source rather than [`RestRig::default`]).
+    pub fn t_pose_source() -> Self {
         let source_rest_positions = canonical_t_pose_positions();
         let (source_left_fingers, source_right_fingers) =
             canonical_t_pose_fingers(&source_rest_positions);
@@ -308,58 +313,41 @@ pub fn canonical_t_pose_fingers(
     (left, right)
 }
 
-#[inline]
-fn sanitize_quat(q: Quat) -> Quat {
-    if q.is_finite() && q.length_squared() > 1e-12 {
-        q.normalize()
-    } else {
-        Quat::IDENTITY
-    }
+/// Returns forearm-aligned proximal finger rest positions for an arbitrary rest pose
+/// (such as [`RestRig::default`]'s A-pose), rotating the canonical T-pose hand offsets
+/// onto each hand's actual rest forearm vector.
+pub fn canonical_rest_rig_fingers(
+    positions: &[Vec3; JointId::COUNT],
+) -> (HandFingerPositions, HandFingerPositions) {
+    let lh = positions[JointId::LeftHand as usize];
+    let rh = positions[JointId::RightHand as usize];
+    let l_forearm = lh - positions[JointId::LeftLowerArm as usize];
+    let r_forearm = rh - positions[JointId::RightLowerArm as usize];
+
+    let l_rot = aim_safe(Vec3::NEG_X, l_forearm);
+    let r_rot = aim_safe(Vec3::X, r_forearm);
+
+    let left = HandFingerPositions::new(
+        lh + l_rot * Vec3::new(-0.075, 0.0, 0.025),
+        lh + l_rot * Vec3::new(-0.078, 0.0, 0.0),
+        lh + l_rot * Vec3::new(-0.075, 0.0, -0.025),
+    );
+    let right = HandFingerPositions::new(
+        rh + r_rot * Vec3::new(0.075, 0.0, 0.025),
+        rh + r_rot * Vec3::new(0.078, 0.0, 0.0),
+        rh + r_rot * Vec3::new(0.075, 0.0, -0.025),
+    );
+    (left, right)
 }
 
 /// Computes the shortest-arc unit quaternion rotating direction `from` onto `to`,
 /// safely handling antiparallel, parallel, zero-length, and non-finite vectors
 /// without panicking or producing `NaN`.
 ///
-/// For antiparallel vectors (`dot <= -1 + 1e-6`), selects the cardinal axis
-/// (`X`, `Y`, or `Z`) most orthogonal to `from` to construct a deterministic
-/// `180°` rotation axis.
+/// Delegates to [`crate::rig::align_vectors`].
+#[inline]
 pub fn aim_safe(from: Vec3, to: Vec3) -> Quat {
-    if !from.is_finite() || !to.is_finite() {
-        return Quat::IDENTITY;
-    }
-    let from_len_sq = from.length_squared();
-    let to_len_sq = to.length_squared();
-    if from_len_sq <= 1e-12 || to_len_sq <= 1e-12 {
-        return Quat::IDENTITY;
-    }
-
-    let a = from / from_len_sq.sqrt();
-    let b = to / to_len_sq.sqrt();
-    let dot = a.dot(b);
-
-    if dot >= 1.0 - 1e-6 {
-        return Quat::IDENTITY;
-    }
-
-    if dot <= -1.0 + 1e-6 {
-        // Antiparallel: pick the cardinal axis aligned with the smallest component of `a`.
-        let ax = a.x.abs();
-        let ay = a.y.abs();
-        let az = a.z.abs();
-        let cardinal = if ax <= ay && ax <= az {
-            Vec3::X
-        } else if ay <= az {
-            Vec3::Y
-        } else {
-            Vec3::Z
-        };
-        let axis = a.cross(cardinal).normalize();
-        return Quat::from_xyzw(axis.x, axis.y, axis.z, 0.0);
-    }
-
-    let cross = a.cross(b);
-    Quat::from_xyzw(cross.x, cross.y, cross.z, 1.0 + dot).normalize()
+    align_vectors(from, to)
 }
 
 /// Builds a right-handed orthonormal palm basis `Mat3 = [u, z × u, z]` where:
@@ -403,7 +391,7 @@ pub fn resolve_palm_frame(
     fingers: &HandFingerPositions,
     default_side_sign: f32,
 ) -> Mat3 {
-    let rest_hand_rot = sanitize_quat(rest_hand_world_rot);
+    let rest_hand_rot = safe_normalize_quat(rest_hand_world_rot);
 
     // Primary distal axis: wrist -> middleProximal if present, else forearm direction.
     let distal = fingers
@@ -499,7 +487,7 @@ pub fn retarget_pose_with_options(
     let mut d_src = [Quat::IDENTITY; JointId::COUNT];
     for joint in TOPOLOGICAL_ORDER {
         let idx = joint as usize;
-        let local = sanitize_quat(source.rotations[idx]);
+        let local = safe_normalize_quat(source.rotations[idx]);
         d_src[idx] = match joint.parent() {
             Some(parent) => (d_src[parent as usize] * local).normalize(),
             None => local,
@@ -579,7 +567,7 @@ pub fn retarget_pose_with_options(
             // World delta mapping: D_posed_palm * palm_tgt^T = (D_src[hand] * palm_src) * palm_tgt^T.
             let d_posed_palm = Mat3::from_quat(d_src[h_idx]) * palm_src;
             let d_hand_mat = d_posed_palm * palm_tgt.transpose();
-            d_tgt[h_idx] = sanitize_quat(Quat::from_mat3(&d_hand_mat));
+            d_tgt[h_idx] = safe_normalize_quat(Quat::from_mat3(&d_hand_mat));
         }
     }
 
@@ -777,7 +765,8 @@ mod tests {
         source.set_rot(JointId::LeftUpperLeg, Quat::from_rotation_x(-0.5));
         source.set_rot(JointId::LeftLowerLeg, Quat::from_rotation_x(0.8));
 
-        let retargeted = retarget_pose(&source, &target);
+        let retargeted =
+            retarget_pose_with_options(&source, &target, &RetargetOptions::t_pose_source());
 
         assert!(
             (retargeted.root_pos - source.root_pos).length() < 1e-5,
@@ -790,6 +779,19 @@ mod tests {
             assert!(
                 dot > 1.0 - 1e-5,
                 "joint {} mismatch: dot={dot}",
+                joint.name()
+            );
+        }
+
+        // Default RetargetOptions (RestRig A-pose) to RestRig A-pose must also be exact identity.
+        let rest_target = TargetRig::from_rest_rig(&RestRig::default());
+        let rest_retargeted = retarget_pose(&source, &rest_target);
+        assert!((rest_retargeted.root_pos - source.root_pos).length() < 1e-5);
+        for joint in JointId::ALL {
+            let dot = rest_retargeted.rot(joint).dot(source.rot(joint)).abs();
+            assert!(
+                dot > 1.0 - 1e-5,
+                "rest-rig identity mismatch at {}: dot={dot}",
                 joint.name()
             );
         }
@@ -818,15 +820,16 @@ mod tests {
         source.set_rot(JointId::LeftLowerArm, Quat::from_rotation_y(0.25));
         source.set_rot(JointId::LeftHand, Quat::from_rotation_x(-0.2));
 
-        // Compute source posed world directions on canonical T-pose.
+        // Compute source posed world directions on default RestRig (A-pose) AND T-pose source.
         let src_rig = TargetRig::canonical_t_pose();
+        let t_opts = RetargetOptions::t_pose_source();
         let d_src = posed_world_deltas(&source, &src_rig);
 
         for (label, target) in [
             ("with_fingers", &a_with_fingers),
             ("without_fingers", &a_without_fingers),
         ] {
-            let retargeted = retarget_pose(&source, target);
+            let retargeted = retarget_pose_with_options(&source, target, &t_opts);
             let d_tgt = posed_world_deltas(&retargeted, target);
 
             // Check that every articulated arm bone points in the exact same world direction as source.
@@ -897,13 +900,40 @@ mod tests {
         }
 
         // Also confirm A-pose with fingers and A-pose without fingers agree to machine precision on every joint.
-        let r_with = retarget_pose(&source, &a_with_fingers);
-        let r_without = retarget_pose(&source, &a_without_fingers);
+        let r_with = retarget_pose_with_options(&source, &a_with_fingers, &t_opts);
+        let r_without = retarget_pose_with_options(&source, &a_without_fingers, &t_opts);
         for joint in JointId::ALL {
             let dot = r_with.rot(joint).dot(r_without.rot(joint)).abs();
             assert!(
                 dot > 1.0 - 1e-5,
                 "joint {} diverged between finger and finger-less fallback: dot={dot}",
+                joint.name()
+            );
+        }
+
+        // Also confirm default RetargetOptions (RestRig A-pose) maps cleanly onto canonical T-pose!
+        let rest_src = TargetRig::from_rest_rig(&RestRig::default());
+        let d_rest_src = posed_world_deltas(&source, &rest_src);
+        let t_target = TargetRig::canonical_t_pose();
+        let rest_to_t = retarget_pose(&source, &t_target);
+        let d_t_tgt = posed_world_deltas(&rest_to_t, &t_target);
+        for (joint, child) in [
+            (JointId::LeftUpperArm, JointId::LeftLowerArm),
+            (JointId::LeftLowerArm, JointId::LeftHand),
+            (JointId::RightUpperArm, JointId::RightLowerArm),
+            (JointId::RightLowerArm, JointId::RightHand),
+        ] {
+            let src_dir = (d_rest_src[joint as usize]
+                * (rest_src.rest_positions[child as usize]
+                    - rest_src.rest_positions[joint as usize]))
+                .normalize();
+            let tgt_dir = (d_t_tgt[joint as usize]
+                * (t_target.rest_positions[child as usize]
+                    - t_target.rest_positions[joint as usize]))
+                .normalize();
+            assert!(
+                (src_dir - tgt_dir).length() < 1e-4,
+                "[rest_to_t] limb {} direction mismatch: src={src_dir}, tgt={tgt_dir}",
                 joint.name()
             );
         }
@@ -935,9 +965,10 @@ mod tests {
         let rig_fallback =
             TargetRig::canonical_a_pose(drop_rad, false).with_rest_rotations(rest_rots);
 
-        let source = Pose::default(); // T-pose: right palm normal points down (-Y).
-        let out_fingers = retarget_pose(&source, &rig_with_fingers);
-        let out_fallback = retarget_pose(&source, &rig_fallback);
+        let source = Pose::default(); // T-pose source: right palm normal points down (-Y).
+        let t_opts = RetargetOptions::t_pose_source();
+        let out_fingers = retarget_pose_with_options(&source, &rig_with_fingers, &t_opts);
+        let out_fallback = retarget_pose_with_options(&source, &rig_fallback, &t_opts);
 
         let d_fingers = posed_world_deltas(&out_fingers, &rig_with_fingers);
         let d_fallback = posed_world_deltas(&out_fallback, &rig_fallback);
@@ -963,7 +994,7 @@ mod tests {
 
     #[test]
     fn root_pos_scales_proportionally_for_shorter_avatar() {
-        let mut scaled_pos = canonical_t_pose_positions();
+        let mut scaled_pos = RestRig::default().rest_positions();
         for v in &mut scaled_pos {
             *v *= 0.75;
         }

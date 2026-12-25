@@ -9,7 +9,7 @@ use core::f32::consts::{PI, TAU};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::rig::{orient_yzx, safe_normalize_quat};
+use crate::rig::{RestRig, orient_yzx, safe_normalize_quat};
 use crate::types::{JointId, Pose};
 
 const DEG: f32 = PI / 180.0;
@@ -151,8 +151,9 @@ impl GaitState {
     /// seconds and returns the resulting [`Pose`].
     ///
     /// Uses exact closed-form integration for the critically damped spring-damper
-    /// (`zeta = 1.0`), guaranteeing unconditional stability and monotonic decay to zero
-    /// for any positive `dt_s`.
+    /// (`zeta = 1.0`), guaranteeing unconditional stability and non-oscillatory decay
+    /// to zero for any positive `dt_s` (with at most one zero crossing when initial
+    /// displacement and velocity have opposing signs).
     pub fn step(
         &mut self,
         params: &GaitParams,
@@ -344,7 +345,8 @@ pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_r
     let surge_run = -0.0062 * (p2 - 0.46).sin();
     let root_z = lerp(surge_walk, surge_run, run) * act * stride_scale;
 
-    pose.root_pos = Vec3::new(root_x, root_y, root_z);
+    // Absolute hip world position in metres (+Y up, rest hip height = RestRig::DEFAULT_HIPS_Y_M).
+    pose.root_pos = Vec3::new(root_x, RestRig::DEFAULT_HIPS_Y_M + root_y, root_z);
 
     // -------------------------------------------------------------------------
     // 2. Pelvis & trunk counter-rotation (computed in world space, converted to local).
@@ -799,7 +801,7 @@ mod tests {
         let params = GaitParams::default();
         for phase in [0.0, 0.7, PI, 4.5, TAU - 0.01] {
             let pose = evaluate_gait(&params, phase, 0.0, 0.0);
-            assert_eq!(pose.root_pos, Vec3::ZERO);
+            assert_eq!(pose.root_pos, Pose::default().root_pos);
             for j in JointId::ALL {
                 assert_eq!(pose.rot(j), Quat::IDENTITY);
             }
@@ -990,7 +992,7 @@ mod tests {
         );
 
         let final_pose = state.step(&params, dt, 0.0, 0.0);
-        assert!(final_pose.root_pos.length() < 1e-4);
+        assert!((final_pose.root_pos - Pose::default().root_pos).length() < 1e-4);
         for j in JointId::ALL {
             assert!(final_pose.rot(j).angle_between(Quat::IDENTITY) < 1e-4);
         }

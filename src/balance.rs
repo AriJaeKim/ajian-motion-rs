@@ -27,7 +27,7 @@ pub struct BalanceParams {
     pub max_horizontal_shift_m: f32,
     /// Slope uphill CoM counter-lean offset per unit horizontal ground normal component (default: `0.045`).
     pub slope_uphill_shift_m: f32,
-    /// Safety margin subtracted from maximum straight-leg reach to prevent knee lock/pop (default: `0.008`).
+    /// Safety margin subtracted from maximum straight-leg reach to prevent knee lock/pop (default: `0.0011`).
     pub leg_reach_margin_m: f32,
     /// Soft-minimum smoothing radius (metres) for pelvis height ceiling clamping (default: `0.0047`).
     pub height_softmin_radius_m: f32,
@@ -176,6 +176,12 @@ pub fn support_polygon_margin_with_radius(
 /// the character's CoM balanced over the support polygon and both legs within anatomical
 /// reach on slopes, wide stances, and sudden stops.
 ///
+/// # Coordinate Frame
+/// `left_foot`, `right_foot`, and `com` must be supplied in **character-relative
+/// coordinates** (metres, `+Y` up, `+Z` forward, `+X` actor right), centered horizontally
+/// around the character's rest pelvis origin (`rig.offset(JointId::Hips)` in `XZ`) with
+/// `Y` measured from the local ground plane.
+///
 /// Uses [`BalanceParams::default`]. See [`pelvis_balance_offset_with_params`] for custom tuning.
 #[inline]
 pub fn pelvis_balance_offset(
@@ -196,6 +202,10 @@ pub fn pelvis_balance_offset(
 }
 
 /// Computes the pelvis balance and grounding offset using explicit [`BalanceParams`].
+///
+/// `left_foot`, `right_foot`, and `com` must be in **character-relative coordinates**
+/// centered horizontally on `rig.offset(JointId::Hips)` in `XZ` (with `Y` above the local
+/// ground plane). Returns a translation delta to add to the pelvis position.
 pub fn pelvis_balance_offset_with_params(
     rig: &RestRig,
     left_foot: Vec3,

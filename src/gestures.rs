@@ -6,13 +6,14 @@
 //! shoulder/arm/leg channels, analytical 2-bone leg IK for grounded stances,
 //! and exact zero-weight neutral endpoints at `t = 0` and `t = duration`.
 
+use crate::rig::RestRig;
 use crate::types::{JointId, Pose};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::f32::consts::TAU;
 
-/// Standing neutral pelvis height in metres, matching Ajian Motion's portable rig.
-pub const NEUTRAL_HIP_HEIGHT_M: f32 = 0.904;
+/// Standing neutral pelvis height in metres, aligned with [`RestRig::DEFAULT_HIPS_Y_M`] (`0.910 m`).
+pub const NEUTRAL_HIP_HEIGHT_M: f32 = RestRig::DEFAULT_HIPS_Y_M;
 
 /// Rest ankle height above ground in metres (flat-footed stance).
 const REST_SOLE_Y_M: f32 = 0.075;
@@ -105,7 +106,7 @@ pub(crate) fn orient_deg(pitch_x: f32, yaw_y: f32, roll_z: f32) -> Quat {
 
 /// Converts world-space joint orientations into parent-relative local rotations.
 #[inline]
-fn world_to_local(world: &[Quat; JointId::COUNT]) -> [Quat; JointId::COUNT] {
+pub(crate) fn world_to_local(world: &[Quat; JointId::COUNT]) -> [Quat; JointId::COUNT] {
     let mut local = [Quat::IDENTITY; JointId::COUNT];
     for joint in JointId::ALL {
         let idx = joint as usize;
