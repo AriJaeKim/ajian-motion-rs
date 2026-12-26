@@ -3,7 +3,9 @@
 
 pub mod balance;
 pub mod bvh;
+pub mod check;
 pub mod compose;
+pub mod digits;
 pub mod gait;
 pub mod gestures;
 pub mod retarget;
