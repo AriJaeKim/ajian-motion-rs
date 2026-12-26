@@ -2,7 +2,7 @@
 //! `ajian-motion`.
 //!
 //! Exercises `evaluate_gait`, `evaluate_gesture`, `ValidatedScene::evaluate_pose`,
-//! `forward_kinematics`, `retarget_pose`, and `export_bvh` over 10,000 measured
+//! body and digit FK, `carry_digits`, `retarget_pose`, and `export_bvh` over 10,000 measured
 //! iterations each and reports median ns/eval plus exact heap allocation counts.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -14,6 +14,7 @@ use std::time::Instant;
 use ajian_motion::Pose;
 use ajian_motion::bvh::{BvhConfig, export_bvh};
 use ajian_motion::compose::{EventKind, MotionEvent, Scene, Side, ValidatedScene};
+use ajian_motion::digits::{Pose51, carry_digits};
 use ajian_motion::gait::{GaitParams, evaluate_gait};
 use ajian_motion::gestures::{GestureKind, evaluate_gesture};
 use ajian_motion::retarget::{TargetRig, retarget_pose};
@@ -173,6 +174,7 @@ fn main() {
         };
     }
 
+    let mut world = Pose51::default().forward_kinematics().unwrap();
     let results = [
         run_bench("evaluate_gait", true, |i| {
             let phase = ((i & 1023) as f32) * (TAU / 1024.0);
@@ -201,6 +203,16 @@ fn main() {
             let pose = &sample_poses[i & 15];
             let fk = forward_kinematics(black_box(&rig), black_box(pose));
             black_box(fk);
+        }),
+        run_bench("Pose51::forward_kinematics", true, |i| {
+            let pose = Pose51::from(black_box(&sample_poses[i & 15]));
+            black_box(pose.forward_kinematics().unwrap());
+        }),
+        run_bench("carry_digits", true, |i| {
+            let q = sample_poses[i & 15]
+                .rot(ajian_motion::JointId::RightHand)
+                .as_dquat();
+            carry_digits(black_box(&mut world), Side::Right, black_box(q)).unwrap();
         }),
         run_bench("retarget_pose", true, |i| {
             let pose = &sample_poses[i & 15];
@@ -246,4 +258,20 @@ fn main() {
             );
         }
     }
+}
+
+// This example has its own counting allocator and no other tests running
+// alongside it. Keep the allocation contract covered by --all-targets.
+#[test]
+fn warmed_digit_fk_and_carry_allocate_nothing() {
+    let pose = Pose51::default();
+    let fk = run_bench("digit FK", true, |_| {
+        black_box(black_box(&pose).forward_kinematics().unwrap());
+    });
+    let mut world = pose.forward_kinematics().unwrap();
+    let carry = run_bench("digit carry", true, |i| {
+        let q = glam::DQuat::from_rotation_x((i % 100) as f64 * 0.01);
+        carry_digits(black_box(&mut world), Side::Left, q).unwrap();
+    });
+    assert_eq!((fk.allocs, carry.allocs), (0, 0));
 }
