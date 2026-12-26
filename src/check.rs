@@ -2,7 +2,7 @@
 //! Only the feet count as support. External props and angular momentum are unknown.
 
 use crate::compose::{Clip, Side};
-use crate::digits::{LABELS, Pose51, World51, palm, tip};
+use crate::digits::{LABELS, Pose51, World51, palm, tip, unit};
 use glam::{DQuat, DVec2, DVec3, Vec3Swizzles};
 use serde::Serialize;
 use std::ops::Range;
@@ -216,7 +216,8 @@ fn analyze(
             .forward_kinematics()
             .ok_or(CheckError::InvalidPose(i))?;
         for j in (9..24).chain(28..43) {
-            let angle = turn(pose.rotations[j]);
+            let local = unit(pose.rotations[j]).ok_or(CheckError::InvalidPose(i))?;
+            let angle = turn(local);
             if angle > fold.0 {
                 fold = (angle, i, j);
             }
@@ -474,7 +475,8 @@ fn outside(point: DVec2, f: &Sample) -> f64 {
         .iter()
         .zip(f.down)
         .filter(|(_, down)| *down)
-        .map(|(p, _)| DVec2::new(rounded(p.x, 1e6), rounded(p.z, 1e6)))
+        // total_cmp distinguishes signed zeros, which can split a column.
+        .map(|(p, _)| DVec2::new(rounded(p.x, 1e6) + 0.0, rounded(p.z, 1e6) + 0.0))
         .collect();
     contacts.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     contacts.dedup();
@@ -525,10 +527,11 @@ fn gravity(frames: &[Sample], dt: f64, out: &mut Measurements) -> Result<(), Che
         }
     }
     if out.flights > 0 {
-        if !flight_sum.is_finite() {
+        let flight = rounded(flight_sum / out.flights as f64, 10000.);
+        if !flight.is_finite() {
             return Err(CheckError::NonFiniteMeasurement);
         }
-        out.flight = Some(rounded(flight_sum / out.flights as f64, 10000.));
+        out.flight = Some(flight);
     }
 
     let mut drop = vec![0.; n];
@@ -590,4 +593,20 @@ fn gravity(frames: &[Sample], dt: f64, out: &mut Measurements) -> Result<(), Che
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collinear_contacts_keep_both_endpoints_across_signed_zero() {
+        let mut sample = Sample::new(Pose51::default().forward_kinematics().unwrap());
+        sample.down[..3].fill(true);
+        sample.sole[0] = DVec3::new(-1e-7, 0., 1.);
+        sample.sole[1] = DVec3::new(1e-7, 0., 0.);
+        sample.sole[2] = DVec3::new(1e-7, 0., 2.);
+        assert_eq!(outside(DVec2::ZERO, &sample), 0.);
+        assert_eq!(outside(DVec2::new(0., 2.), &sample), 0.);
+    }
 }

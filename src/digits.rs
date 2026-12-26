@@ -192,9 +192,15 @@ impl Pose51 {
     }
 }
 
-fn unit(q: DQuat) -> Option<DQuat> {
-    let norm = q.length();
-    (norm.is_finite() && norm > 0.).then(|| q / norm)
+pub(crate) fn unit(q: DQuat) -> Option<DQuat> {
+    let components = q.to_array();
+    let max_abs = components.map(f64::abs).into_iter().fold(0., f64::max);
+    if !q.is_finite() || max_abs == 0. {
+        return None;
+    }
+    // Scale before squaring. The reciprocal of a subnormal can overflow,
+    // so divide each component directly.
+    Some(DQuat::from_array(components.map(|v| v / max_abs)).normalize())
 }
 
 impl Pose51 {

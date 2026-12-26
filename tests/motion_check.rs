@@ -164,6 +164,35 @@ fn sign_flips_and_nonunit_quaternions_do_not_change_motion() {
 }
 
 #[test]
+fn tiny_quaternions_preserve_unit_rotations_and_finger_warnings() {
+    let expected = DQuat::from_xyzw(13., 0., 0., 7.).normalize();
+    for scale in [2e-163, f64::from_bits(1)] {
+        let q = DQuat::from_xyzw(13. * scale, 0., 0., 7. * scale);
+        let mut pose = Pose51::default();
+        pose.rotations[0] = q;
+        pose.rotations[index(36).unwrap()] = q;
+        let world = pose.forward_kinematics().unwrap();
+        assert!(world.rotations()[0].abs_diff_eq(expected, 1e-14));
+        let m = measure(&[pose; 9], 1.).unwrap();
+        assert!((m.fold - (2. * 13_f64.atan2(7.)).to_degrees()).abs() < 0.0001);
+        assert!(kinds(&m).contains(&Kind::Fingers));
+    }
+}
+
+#[test]
+fn flight_rounding_overflow_is_rejected() {
+    let poses = [0., 0.2, 0.01, 0.01, 0.01, 0.01, 0., 0., 0.].map(|dy| {
+        let mut pose = Pose51::default();
+        pose.root_pos.y += dy;
+        pose
+    });
+    assert_eq!(
+        measure(&poses, 8e-154).unwrap_err(),
+        CheckError::NonFiniteMeasurement
+    );
+}
+
+#[test]
 fn malformed_clips_fail_before_analysis() {
     let mut poses = vec![Pose51::default(); 9];
     assert_eq!(measure(&poses[..8], 1.).unwrap_err(), CheckError::TooShort);
