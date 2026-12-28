@@ -66,6 +66,8 @@ jobs:
           cargo --version
       - name: Run tests
         run: cargo test --locked
+      - name: Check digit allocations
+        run: cargo test --locked --example quick_bench
 
   wasm-check:
     name: wasm32-unknown-unknown check
