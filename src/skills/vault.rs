@@ -182,14 +182,15 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
     }
     let obstacle_z_m = divider * travel_m;
 
-    // Pelvis apex & C1 Hermite vertical trajectory from `vault12.py::curve_root`,
-    // with apex clearance >= h + 0.36 m so hip-relative leg tuck clears both ankles and toes
-    // above `height_m` while keeping hip-to-ankle span >= 0.30 m and leg velocity < 25 rad/s.
+    // Pelvis apex & C1 Hermite vertical trajectory based on `vault12.py::curve_root`.
+    // Apex clearance is raised above upstream `vault12.py` (`h + 0.36 m` plus `0.025 * (energy - 1)`)
+    // so hip-relative leg tuck keeps both ankles and toes above `height_m` while maintaining
+    // hip-to-ankle span >= 0.25 m and leg angular velocity <= 25 rad/s.
     let threshold = ((h - 0.666) / 0.378).clamp(0.0, 1.0);
     let mut apex_height_m =
         (h + [0.36_f32, 0.36, 0.36][idx] + 0.025 * (energy - 1.0)).max([1.14_f32, 1.15, 1.08][idx]);
     if params.exchange {
-        apex_height_m = (h + 0.36).max(1.08);
+        apex_height_m = (h + 0.36 + 0.025 * (energy - 1.0)).max(1.08);
     }
 
     let t = u_clamped * duration_s;
@@ -271,6 +272,15 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
     // Full-body posture: C1-smooth `sin^2(PI * u01)` clearance envelope (zero slope at u = 0, 1).
     let u01 = u_clamped.clamp(0.0, 1.0);
     let vault_env = smoother(u_clamped, -0.35, 0.05) * (1.0 - smoother(u_clamped, 0.92, 1.35));
+    // Smooth obstacle-relative Z gate holds pelvis clearance above `h + 0.26 m` while the body
+    // is still crossing deep (`depth_m = 0.394`), `exchange`, or exit-faster (`exit > entry`) vaults.
+    let obs_half = 0.5 * b + 0.16;
+    let body_dz = root_z - obstacle_z_m;
+    let body_obs_dist = (body_dz * body_dz + 1.0e-3).sqrt();
+    let body_over_obs =
+        vault_env * (1.0 - smoother(body_obs_dist, obs_half + 0.10, obs_half + 0.75));
+    let hip_deficit = (h + 0.26) - hip_y;
+    hip_y += body_over_obs * 0.5 * (hip_deficit + (hip_deficit * hip_deficit + 0.0025).sqrt());
     let sin_u = (PI * u01).sin();
     let clear_bell = sin_u * sin_u * vault_env;
     let trunk_pitch = match idx {
@@ -299,15 +309,12 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
     let q_head_w = orient_yzx(0.10 * vault_env, -trunk_yaw * 0.3, -trunk_roll * 0.5);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // Legs solved with IK across the entire `u ∈ [-0.5, 1.5]` window. Expressing tucked ankle
-    // height relative to `hip_y` (`hip_y - mix(0.835, 0.14, obs_u_env)`) cancels pelvis vertical
-    // velocity from the knee bend so leg angular velocity stays well under 25 rad/s across all
-    // 27 style × height × speed cases, while both ankles and toes clear `height_m` over the
-    // obstacle and `vault_env` guarantees `lift_m == 0` at `u = -0.5` and `u = 1.5`.
+    // Legs solved with IK across the entire `u ∈ [-0.5, 1.5]` window. Combining the phase tuck
+    // `obs_u_env` with an obstacle-relative Z gate `over_obs` via
+    // `tuck_env = 1 - (1 - obs_u_env) * (1 - over_obs)` ensures deep (`depth_m = 0.394`),
+    // `exchange`, and exit-faster (`exit > entry`) crossings keep both ankles and toes above
+    // `height_m` while `vault_env` guarantees `lift_m == 0` at `u = -0.5` and `u = 1.5`.
     let obs_u_env = ease(u_clamped, -0.35, 0.25) * (1.0 - ease(u_clamped, 0.75, 1.35));
-    let hip_to_ankle_y = mix(DEFAULT_HIPS_Y_M - DEFAULT_ANKLE_HEIGHT_M, 0.14, obs_u_env);
-    let raw_lift = (hip_y - hip_to_ankle_y) - DEFAULT_ANKLE_HEIGHT_M;
-    let lift_m = vault_env * (0.5 * (raw_lift + (raw_lift * raw_lift + 0.0004).sqrt()));
     for side in [-1.0_f32, 1.0_f32] {
         let lead_phase = if side < 0.0 {
             smoother(u_clamped, 0.101, 0.46) * (1.0 - smoother(u_clamped, 0.646, 1.023))
@@ -316,13 +323,21 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
         };
         let tuck = mix(clear_bell, lead_phase, if idx == 1 { 0.25 } else { 0.65 });
         let raw_z = root_z - 0.05 * tuck + side * 0.04 * (1.0 - clear_bell) * vault_env;
+        let dz_obs = raw_z - obstacle_z_m;
+        let dist_obs_z = (dz_obs * dz_obs + 1.0e-3).sqrt();
+        let over_obs = vault_env * (1.0 - smoother(dist_obs_z, obs_half, obs_half + 0.65));
+        let tuck_env = 1.0 - (1.0 - obs_u_env) * (1.0 - over_obs);
+
+        let hip_to_ankle_y = mix(DEFAULT_HIPS_Y_M - DEFAULT_ANKLE_HEIGHT_M, 0.14, tuck_env);
+        let raw_lift = (hip_y - hip_to_ankle_y) - DEFAULT_ANKLE_HEIGHT_M;
+        let lift_m = vault_env * (0.5 * (raw_lift + (raw_lift * raw_lift + 0.0004).sqrt()));
 
         // Route ankles outward & slightly aft during obstacle crossing so hip-to-ankle span
-        // stays >= 0.30 m even on tall vaults (zero knee whip) and toes clear the front lip.
-        let ankle_x = hip_x + side * (0.095 + 0.10 * tuck + 0.14 * obs_u_env);
-        let ankle_z = raw_z - 0.16 * obs_u_env;
+        // stays >= 0.25 m even on tall vaults (zero knee whip) and toes clear the front lip.
+        let ankle_x = hip_x + side * (0.095 + 0.10 * tuck + 0.14 * tuck_env);
+        let ankle_z = raw_z - 0.16 * tuck_env;
         let pole_outward_x = 0.14 + 0.28 * tuck * if idx == 1 { 0.7 } else { 1.0 };
-        let foot_pitch = 0.10 * clear_bell * (1.0 - 0.8 * obs_u_env);
+        let foot_pitch = 0.10 * clear_bell * (1.0 - 0.8 * tuck_env);
 
         solve_leg_ik(
             &mut pose,

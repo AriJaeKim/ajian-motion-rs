@@ -845,6 +845,92 @@ fn vault_exact_entry_and_exit_velocities_and_full_range_fk_grounding() {
             }
         }
     }
+
+    // Deep obstacles (`depth_m in {0.068, 0.162, 0.394}`), `exchange: true`, and exit-faster
+    // pairs `(2.5, 4.0)` and `(2.0, 5.337)` at max height `h = 1.078`.
+    let leg_joints = [
+        JointId::LeftUpperLeg,
+        JointId::LeftLowerLeg,
+        JointId::RightUpperLeg,
+        JointId::RightLowerLeg,
+    ];
+    let mut edge_cases = Vec::new();
+    for depth_m in [0.068_f32, 0.162, 0.394] {
+        for &(speed_mps, exit_speed_mps) in &[(2.5_f32, 4.0_f32), (2.0, 5.337)] {
+            for style in [VaultStyle::Single, VaultStyle::Double, VaultStyle::Seat] {
+                edge_cases.push(VaultParams {
+                    style,
+                    height_m: 1.078,
+                    depth_m,
+                    speed_mps,
+                    exit_speed_mps,
+                    exchange: false,
+                    ..VaultParams::default()
+                });
+            }
+        }
+    }
+    for &(speed_mps, exit_speed_mps) in &[(2.5_f32, 4.0_f32), (2.0, 5.337), (3.725, 3.725)] {
+        edge_cases.push(VaultParams {
+            style: VaultStyle::Seat,
+            height_m: 1.078,
+            depth_m: 0.394,
+            speed_mps,
+            exit_speed_mps,
+            exchange: true,
+            ..VaultParams::default()
+        });
+    }
+    for params in edge_cases {
+        let s0 = sample_vault(&params, 0.0);
+        let d = s0.duration_s;
+        let obs_z = s0.obstacle_z_m;
+        let half_depth = 0.5 * params.depth_m;
+        let steps = 80usize;
+        let du = 2.0 / steps as f32;
+        let dt = du * d;
+        let mut prev_pose: Option<Pose> = None;
+        for i in 0..=steps {
+            let u = -0.5 + du * i as f32;
+            let sample = sample_vault(&params, u);
+            let (wp, _) = forward_kinematics(&rig, &sample.pose);
+            for j in [
+                JointId::LeftFoot,
+                JointId::RightFoot,
+                JointId::LeftToe,
+                JointId::RightToe,
+            ] {
+                let p = wp[j as usize];
+                assert!(
+                    p.y >= -0.002,
+                    "vault edge {params:?} u={u:.3} {j:?} floor penetration: y={}",
+                    p.y
+                );
+                if (p.z - obs_z).abs() <= half_depth {
+                    assert!(
+                        p.y >= params.height_m,
+                        "vault edge {params:?} u={u:.3} {j:?} clipped obstacle top: y={:.4} < {:.4} at z={:.4} (obs_z={obs_z:.4})",
+                        p.y,
+                        params.height_m,
+                        p.z
+                    );
+                }
+            }
+            if let Some(prev) = prev_pose {
+                for lj in leg_joints {
+                    let qa = prev.rotations[lj as usize];
+                    let qb = qtime_sign_continuity(qa, sample.pose.rotations[lj as usize]);
+                    let dq = qa.conjugate() * qb;
+                    let omega = 2.0 * Vec3::new(dq.x, dq.y, dq.z).length() / dt;
+                    assert!(
+                        omega <= 25.0,
+                        "vault edge {params:?} u={u:.3} {lj:?} angular vel {omega:.2} rad/s > 25 rad/s"
+                    );
+                }
+            }
+            prev_pose = Some(sample.pose);
+        }
+    }
 }
 
 #[test]
