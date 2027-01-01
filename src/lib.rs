@@ -13,3 +13,6 @@ pub mod rig;
 pub mod types;
 
 pub use types::{DEFAULT_HIPS_Y_M, JointId, Pose, TOPOLOGICAL_ORDER};
+pub mod conversational_hands;
+pub mod gesture_pose;
+pub mod stride;

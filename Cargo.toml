@@ -3,7 +3,7 @@ name = "ajian-motion"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Zero-allocation Rust port of Ajian Motion's MIT procedural humanoid motion engine"
+description = "Rust humanoid motion with fitted stride generation and allocation-free pose sampling"
 repository = "https://github.com/AriJaeKim/ajian-motion-rs"
 keywords = ["animation", "procedural", "humanoid", "gait", "bvh"]
 categories = ["game-development", "graphics", "mathematics"]
@@ -12,3 +12,6 @@ categories = ["game-development", "graphics", "mathematics"]
 glam = { version = "0.30", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+
+[build-dependencies]
+miniz_oxide = '=0.8.9'

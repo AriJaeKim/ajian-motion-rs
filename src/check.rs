@@ -1,8 +1,11 @@
 //! Offline measurements for a finished clip on the public Ajian exchange rig.
 //! Only the feet count as support. External props and angular momentum are unknown.
 
+#[path = "check_report.rs"]
+mod check_report;
 use crate::compose::{Clip, Side};
 use crate::digits::{LABELS, Pose51, World51, palm, tip, unit};
+pub use check_report::{check, report};
 use glam::{DQuat, DVec2, DVec3, Vec3Swizzles};
 use serde::Serialize;
 use std::ops::Range;
@@ -70,6 +73,7 @@ pub enum Kind {
 #[derive(Debug, Clone, Serialize)]
 pub struct Finding {
     pub kind: Kind,
+    pub text: String,
     pub at: f64,
     pub value: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +108,8 @@ pub struct Measurements {
     pub stood: f64,
     pub lean: f64,
     pub found: Vec<Finding>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<String>,
 }
 
 fn rounded(x: f64, scale: f64) -> f64 {
@@ -121,7 +127,32 @@ impl Measurements {
         span: Option<Range<usize>>,
     ) -> &mut Finding {
         let time = |i: usize| rounded(dt * i as f64, 1000.);
+        let name = part.unwrap_or_default();
+        let [start, end] = span
+            .as_ref()
+            .map_or([0.; 2], |r| [r.start as f64 * dt, (r.end - 1) as f64 * dt]);
+        let cm = value * 100.;
+        let text = match kind {
+            Kind::Slide => format!(
+                "{name} travels {cm:.1} cm along the floor while down from {start:.2} to {end:.2} s"
+            ),
+            Kind::Dip => format!("{name} sinks {cm:.1} cm below the level the feet stand on"),
+            Kind::Pop => {
+                format!("{name} sits {cm:.1} cm from the path its neighbouring frames trace")
+            }
+            Kind::Fingers => format!("{name} turns {value:.0} degrees from its rest pose"),
+            Kind::Follow => String::new(),
+            Kind::Fall => format!("the mass centre is pulled down at {value:.1} g"),
+            Kind::Load => format!("the feet carry {value:.1} body weights"),
+            Kind::Grip => {
+                format!("the feet need a friction of {value:.1} to push this hard sideways")
+            }
+            Kind::Balance => format!(
+                "the weight presses {cm:.0} cm outside the feet from {start:.2} to {end:.2} s"
+            ),
+        };
         self.found.push(Finding {
+            text,
             kind,
             at: time(frame),
             value: rounded(value, 10000.),
@@ -371,6 +402,12 @@ fn follow(frames: &[Sample], dt: f64, out: &mut Measurements) {
         }
         if let Some((a, b, wrist, digits)) = worst {
             let e = out.note(Kind::Follow, dt, b, gap, Some(LABELS[hand]), Some(a..b + 1));
+            e.text = format!(
+                "{} turns {wrist:.1} degrees but its finger bases turn only {digits:.1} (median) from {:.2} to {:.2} s",
+                LABELS[hand],
+                a as f64 * dt,
+                b as f64 * dt
+            );
             e.palm = Some(rounded(wrist, 1000.));
             e.digits = Some(rounded(digits, 1000.));
         }
@@ -414,9 +451,16 @@ fn pops(frames: &[Sample], dt: f64, out: &mut Measurements) {
             let point = |f: &Sample| f.world.positions()[j] + f.world.rotations()[j] * offset;
             for (i, w) in frames.windows(5).enumerate() {
                 let mid = point(&w[2]);
-                let residual = 4. * ((point(&w[1]) - mid) + (point(&w[3]) - mid))
-                    - (point(&w[0]) - mid)
-                    - (point(&w[4]) - mid);
+                // Keep the reference expression order to resolve equal-size joint peaks.
+                let residual =
+                    -point(&w[0]) + 4. * point(&w[1]) - 6. * mid + 4. * point(&w[3]) - point(&w[4]);
+                let residual = if residual.is_finite() {
+                    residual
+                } else {
+                    4. * ((point(&w[1]) - mid) + (point(&w[3]) - mid))
+                        - (point(&w[0]) - mid)
+                        - (point(&w[4]) - mid)
+                };
                 off[i + 2] = residual.length() / 6.;
             }
             for i in 2..n - 2 {
@@ -593,6 +637,18 @@ fn gravity(frames: &[Sample], dt: f64, out: &mut Measurements) -> Result<(), Che
         }
     }
     Ok(())
+}
+
+pub(crate) fn support(world: World51) -> (f64, f64) {
+    let sample = Sample::new(world);
+    (
+        sample.centre.y,
+        sample
+            .sole
+            .iter()
+            .map(|v| v.y)
+            .fold(f64::INFINITY, f64::min),
+    )
 }
 
 #[cfg(test)]

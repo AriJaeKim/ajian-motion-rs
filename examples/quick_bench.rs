@@ -274,4 +274,17 @@ fn warmed_digit_fk_and_carry_allocate_nothing() {
         carry_digits(black_box(&mut world), Side::Left, q).unwrap();
     });
     assert_eq!((fk.allocs, carry.allocs), (0, 0));
+    let cues: Vec<ajian_motion::conversational_hands::Cue> =
+        serde_json::from_str(r#"[{"at":0.0,"duration":1.0,"form":"beat"}]"#).unwrap();
+    let plan = ajian_motion::gesture_pose::plan_scene(&cues, &[]).unwrap();
+    let before = ALLOC_CALLS.load(Ordering::Relaxed);
+    let mut frame = pose;
+    let mask = ajian_motion::gesture_pose::apply(&mut frame, 0.5, &plan).unwrap();
+    black_box(frame);
+    black_box(ajian_motion::stride::inference::forward(
+        black_box(&[[0.; 21]; 5]),
+        &[0.; 12],
+    ));
+    assert_ne!(mask, 0);
+    assert_eq!(ALLOC_CALLS.load(Ordering::Relaxed), before);
 }

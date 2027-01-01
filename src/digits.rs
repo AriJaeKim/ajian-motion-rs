@@ -80,7 +80,7 @@ pub const LABELS: [&str; JOINTS] = [
 ];
 
 // Parent and rest offset (metres). The root's position comes from the row.
-fn bone(i: usize) -> (usize, DVec3) {
+pub(crate) fn bone(i: usize) -> (usize, DVec3) {
     let v = DVec3::new;
     match i {
         1 => (0, v(0., 0.155, 0.008)),
@@ -222,9 +222,14 @@ impl Pose51 {
             positions: [self.root_pos; JOINTS],
             rotations: [DQuat::IDENTITY; JOINTS],
         };
+        // The public exchange rig derives offsets by differencing its
+        // absolute neutral positions. Preserve that rounding for diagnostic ties.
+        let mut neutral = [DVec3::Y * 0.91; JOINTS];
         world.rotations[0] = unit(self.rotations[0])?;
         for i in 1..JOINTS {
             let (parent, offset) = bone(i);
+            neutral[i] = neutral[parent] + offset;
+            let offset = neutral[i] - neutral[parent];
             let q = world.rotations[parent];
             world.positions[i] = world.positions[parent] + q * offset;
             world.rotations[i] = (q * unit(self.rotations[i])?).normalize();
