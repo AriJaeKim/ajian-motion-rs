@@ -1,0 +1,343 @@
+//! Zero-allocation analytical obstacle vault evaluator ported from Ajian Motion `v6.5.0`
+//! `skills65/engine/vault12.py`.
+//!
+//! Matches upstream style selection thresholds (`resolve_style`), clearance duration/travel
+//! scheduling, pelvis apex Hermite curve, and single/double/seat hand contact windows.
+
+use core::f32::consts::PI;
+
+use glam::Vec3;
+use serde::{Deserialize, Serialize};
+
+use crate::rig::orient_yzx;
+use crate::skills::kin::{
+    ease, eval_hermite, mirror_pose_x, mix, sanitize_f32, set_arm_chain, set_leg_chain,
+    set_midline_chain, smoother,
+};
+use crate::types::{DEFAULT_HIPS_Y_M, Pose};
+
+/// Vault traversal style matching `vault12.py::Vault.style`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VaultStyle {
+    /// Automatically choose style from obstacle height, depth, and approach speed.
+    Auto,
+    /// Single-hand speed vault.
+    Single,
+    /// Two-hand kong/double-plant vault.
+    Double,
+    /// Safety/seat pass vault.
+    Seat,
+}
+
+/// Configuration for analytical obstacle vaulting matching `vault12.py::Vault`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VaultParams {
+    /// Obstacle top height in metres (default: `0.866`, clamped to `[0.657, 1.078]`).
+    pub height_m: f32,
+    /// Obstacle depth along travel axis in metres (default: `0.162`, clamped to `[0.068, 0.394]`).
+    pub depth_m: f32,
+    /// Requested vault style (default: [`VaultStyle::Auto`]).
+    pub style: VaultStyle,
+    /// Approach speed in m/s (default: `3.725`, clamped to `[2.0, 5.447]`).
+    pub speed_mps: f32,
+    /// Optional departure speed in m/s (`0.0` reuses `speed_mps`).
+    pub exit_speed_mps: f32,
+    /// Mirror traversal laterally when `true` (default: `false`).
+    pub left: bool,
+    /// Hand-exchange seat pass over deeper obstacles (default: `false`).
+    pub exchange: bool,
+    /// Arm reach multiplier (default: `1.0`, clamped to `[0.762, 1.26]`).
+    pub arm: f32,
+    /// Vault energy multiplier (default: `1.0`, clamped to `[0.76, 1.24]`).
+    pub energy: f32,
+}
+
+impl Default for VaultParams {
+    fn default() -> Self {
+        Self {
+            height_m: 0.866,
+            depth_m: 0.162,
+            style: VaultStyle::Auto,
+            speed_mps: 3.725,
+            exit_speed_mps: 0.0,
+            left: false,
+            exchange: false,
+            arm: 1.0,
+            energy: 1.0,
+        }
+    }
+}
+
+/// Output sample of [`sample_vault`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct VaultSample {
+    /// Full 22-joint humanoid pose at normalized phase `u`.
+    pub pose: Pose,
+    /// Resolved concrete vault style (never [`VaultStyle::Auto`]).
+    pub style: VaultStyle,
+    /// Scheduled vault clearance duration in seconds.
+    pub duration_s: f32,
+    /// Scheduled forward clearance travel distance in metres.
+    pub travel_m: f32,
+    /// Obstacle center Z location along travel axis in metres.
+    pub obstacle_z_m: f32,
+    /// Left hand obstacle contact weight in `[0, 1]`.
+    pub left_hand_contact: f32,
+    /// Right hand obstacle contact weight in `[0, 1]`.
+    pub right_hand_contact: f32,
+    /// Scheduled pelvis apex height above ground in metres.
+    pub apex_height_m: f32,
+}
+
+/// Resolves [`VaultStyle::Auto`] (or hand-exchange override) using exact `vault12.py::schedule`
+/// thresholds:
+/// - `exchange == true` -> [`VaultStyle::Seat`]
+/// - `height_m > 0.903 && speed_mps < 3.18` -> [`VaultStyle::Seat`]
+/// - `speed_mps > 3.67 && depth_m < 0.27` -> [`VaultStyle::Single`]
+/// - otherwise -> [`VaultStyle::Double`]
+#[inline]
+pub fn resolve_style(params: &VaultParams) -> VaultStyle {
+    if params.exchange {
+        return VaultStyle::Seat;
+    }
+    match params.style {
+        VaultStyle::Auto => {
+            let h = sanitize_f32(params.height_m, 0.866, 0.657, 1.078);
+            let v = sanitize_f32(params.speed_mps, 3.725, 2.0, 5.447);
+            let d = sanitize_f32(params.depth_m, 0.162, 0.068, 0.394);
+            if h > 0.903 && v < 3.18 {
+                VaultStyle::Seat
+            } else if v > 3.67 && d < 0.27 {
+                VaultStyle::Single
+            } else {
+                VaultStyle::Double
+            }
+        }
+        concrete => concrete,
+    }
+}
+
+/// Evaluates an analytical, zero-allocation obstacle vault pose at normalized phase `u`.
+///
+/// `u = 0.0` corresponds to vault launch and `u = 1.0` to landing; extended pre/post phases
+/// in `[-0.5, 1.5]` smoothly blend into neutral running posture.
+pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
+    let style = resolve_style(params);
+    let idx = match style {
+        VaultStyle::Single => 0usize,
+        VaultStyle::Double => 1usize,
+        VaultStyle::Seat | VaultStyle::Auto => 2usize,
+    };
+
+    let h = sanitize_f32(params.height_m, 0.866, 0.657, 1.078);
+    let b = sanitize_f32(params.depth_m, 0.162, 0.068, 0.394);
+    let v = sanitize_f32(params.speed_mps, 3.725, 2.0, 5.447);
+    let energy = sanitize_f32(params.energy, 1.0, 0.76, 1.24);
+    let arm_scale = sanitize_f32(params.arm, 1.0, 0.762, 1.26);
+    let u_clamped = sanitize_f32(u, 0.0, -0.5, 1.5);
+
+    // Exact `vault12.py::schedule` duration & travel formulas (with analytical reference clip).
+    let ref_clip = [0.64_f32, 0.71, 0.70][idx];
+    let drop = h - 1.0;
+    let drive = ((v - 2.15) / 2.85).clamp(0.0, 1.0);
+    let (lo, mut hi) = [(0.585_f32, 0.722), (0.605, 0.831), (0.592, 0.815)][idx];
+    let style_dt = if idx == 0 {
+        -0.031
+    } else if idx == 2 {
+        0.055
+    } else {
+        0.02
+    };
+    let mut time =
+        0.40 * ref_clip + 0.60 * (0.74 - 0.125 * drive) + 0.242 * drop + 0.126 * (b - 0.156)
+            - 0.073 * (energy - 1.0)
+            + style_dt;
+    if params.exchange {
+        time += 0.063;
+        hi = 0.881;
+    }
+    let duration_s = time.clamp(lo, hi);
+
+    let (normal, fast) = [(0.741_f32, 0.844), (0.578, 0.663), (0.568, 0.694)][idx];
+    let mut travel_m = duration_s * (v * mix(normal, fast, drive)).clamp(1.566, 3.954);
+    let min_travel = [1.365_f32, 1.123, 1.072][idx];
+    let max_travel = [2.534_f32, 1.778, 1.858][idx];
+    travel_m = (travel_m + 0.63 * (b - 0.156)).clamp(min_travel, max_travel);
+
+    let mut divider = [0.554_f32, 0.428, 0.414][idx];
+    if params.exchange {
+        divider = 0.523;
+        let take_span = 1.746 + 1.152 * (b - 0.237) + 0.128 * ease(h, 0.821, 1.048);
+        travel_m = (travel_m * 1.021).clamp(take_span, 2.09);
+    }
+    let obstacle_z_m = divider * travel_m;
+
+    // Exact `vault12.py::curve_root` pelvis apex & Hermite trajectory.
+    let threshold = ((h - 0.666) / 0.378).clamp(0.0, 1.0);
+    let mut apex_height_m = (h + [0.332_f32, 0.333, 0.133][idx] + 0.025 * (energy - 1.0))
+        .max([1.122_f32, 1.137, 0.983][idx]);
+    if params.exchange {
+        apex_height_m = (h + 0.109).max(0.884);
+    }
+
+    let t = u_clamped * duration_s;
+    let y0 = [0.879_f32, 0.862, 0.889][idx] + 0.017 * threshold;
+    let y1 = [0.839_f32, 0.818, 0.816][idx];
+    let peak = duration_s * [0.543_f32, 0.494, 0.503][idx];
+    let late_y = 0.707 - 0.031 * threshold;
+    let pre = -0.097 - 0.019 * threshold;
+    let catch = duration_s + 0.114 + 0.034 * threshold;
+    let v0 = (apex_height_m - y0) / peak.max(0.05) * 1.67;
+    let v1 = -((apex_height_m - y1) / (duration_s - peak).max(0.05) * 1.74).max(1.274);
+
+    let y_knots = [
+        (-0.346, 0.87, 0.0),
+        (-0.213, 0.843, -0.456),
+        (pre, 0.764 - 0.027 * threshold, 0.0),
+        (0.0, y0, v0),
+        (peak, apex_height_m, 0.0),
+        (duration_s, y1, v1),
+        (catch, late_y, 0.0),
+        (catch + 0.207, 0.833, 0.416),
+        (catch + 0.34, 0.856, 0.0),
+    ];
+    let y_env =
+        smoother(t, -0.306, pre - 0.017) * (1.0 - smoother(t, catch + 0.012, catch + 0.241));
+    let mut hip_y = mix(DEFAULT_HIPS_Y_M, eval_hermite(t, &y_knots), y_env);
+    if idx == 1 {
+        hip_y -= 0.103 * (1.0 - ease(h, 0.68, 0.912)) * (-((t - 0.067) / 0.156).powi(2)).exp();
+    } else if idx == 0 {
+        hip_y -= 0.037 * (1.0 - ease(h, 0.68, 0.898)) * (-((t - 0.302) / 0.139).powi(2)).exp();
+    }
+    if params.exchange {
+        hip_y -= 0.041 * (-((u_clamped - 0.64) / 0.19).powi(2)).exp();
+    }
+
+    let u01 = u_clamped.clamp(0.0, 1.0);
+    let root_z = travel_m * (0.35 * smoother(u01, 0.0, 1.0) + 0.65 * u01);
+    let take_sign = if idx == 2 { -1.0_f32 } else { 1.0_f32 };
+    let x_knots = [
+        (-0.349, 0.0, 0.0),
+        (pre, 0.024 * take_sign, 0.0),
+        (0.0, 0.022 * take_sign, 0.0),
+        (peak, -0.029, 0.0),
+        (duration_s, 0.019, 0.0),
+        (catch, 0.032, 0.0),
+        (catch + 0.273, 0.0, 0.0),
+    ];
+    let x_env = smoother(t, -0.291, pre) * (1.0 - smoother(t, catch + 0.021, catch + 0.236));
+    let hip_x = eval_hermite(t, &x_knots) * x_env;
+
+    // Exact `vault12.py::hands` contact windows.
+    let (r_open, r_close) = if params.exchange {
+        (0.211_f32, 0.548_f32)
+    } else {
+        [(0.237_f32, 0.649), (0.086, 0.675), (0.164, 0.642)][idx]
+    };
+    let right_hand_contact = smoother(u_clamped, r_open - 0.233, r_open + 0.019)
+        * (1.0 - smoother(u_clamped, r_close - 0.029, r_close + 0.236));
+
+    let left_hand_contact = if params.exchange {
+        smoother(u_clamped, 0.552 - 0.233, 0.552 + 0.019)
+            * (1.0 - smoother(u_clamped, 0.726 - 0.029, 0.726 + 0.236))
+    } else if idx == 1 {
+        smoother(u_clamped, 0.039 - 0.233, 0.039 + 0.019)
+            * (1.0 - smoother(u_clamped, 0.243 - 0.029, 0.243 + 0.236))
+    } else {
+        0.0
+    };
+
+    // Full-body posture: forward dive into support, side hip clearance for Single/Seat,
+    // symmetric kong tuck for Double, and upright landing recovery.
+    let vault_env = smoother(u_clamped, -0.35, 0.05) * (1.0 - smoother(u_clamped, 0.92, 1.35));
+    let clear_bell = (PI * u01).sin().max(0.0) * vault_env;
+    let trunk_pitch = match idx {
+        0 => 0.42 * clear_bell + 0.16 * vault_env,
+        1 => 0.64 * clear_bell + 0.20 * vault_env,
+        _ => 0.34 * clear_bell + 0.14 * vault_env,
+    };
+    let trunk_roll = match idx {
+        0 => -0.30 * clear_bell,
+        1 => 0.0,
+        _ => -0.44 * clear_bell,
+    };
+    let trunk_yaw = match idx {
+        0 => 0.26 * clear_bell,
+        1 => 0.0,
+        _ => 0.42 * clear_bell,
+    };
+
+    let mut pose = Pose {
+        root_pos: Vec3::new(hip_x, hip_y, root_z),
+        rotations: [glam::Quat::IDENTITY; crate::types::JointId::COUNT],
+    };
+
+    let q_hips = orient_yzx(trunk_pitch * 0.65, trunk_yaw * 0.55, trunk_roll * 0.65);
+    let q_upper_chest_w = orient_yzx(trunk_pitch, trunk_yaw, trunk_roll);
+    let q_head_w = orient_yzx(0.10 * vault_env, -trunk_yaw * 0.3, -trunk_roll * 0.5);
+    let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
+
+    // Legs fold tightly over the obstacle lip (`vault12.py::leg_target` / `turn_leg`).
+    for side in [-1.0_f32, 1.0_f32] {
+        let lead_phase = if side < 0.0 {
+            smoother(u_clamped, 0.101, 0.46) * (1.0 - smoother(u_clamped, 0.646, 1.023))
+        } else {
+            smoother(u_clamped, 0.391, 0.639) * (1.0 - smoother(u_clamped, 0.817, 1.032))
+        };
+        let tuck = mix(clear_bell, lead_phase, if idx == 1 { 0.25 } else { 0.65 });
+        let thigh_pitch = -(0.55 + 0.65 * tuck) * vault_env;
+        let knee_flex = ((0.60 + 1.15 * tuck) * vault_env).clamp(0.0, 2.25);
+        let hip_abduction = -side * (0.08 + 0.18 * tuck * if idx == 1 { 0.5 } else { 1.0 });
+        let foot_pitch = (0.35 * tuck) * vault_env;
+
+        set_leg_chain(
+            &mut pose,
+            q_hips,
+            side,
+            thigh_pitch,
+            trunk_yaw * 0.35,
+            hip_abduction,
+            knee_flex,
+            foot_pitch,
+            0.0,
+        );
+    }
+
+    // Arms: supporting hand reaches down/forward to plant on the obstacle top; free arm balances.
+    for (side, contact) in [(-1.0_f32, left_hand_contact), (1.0_f32, right_hand_contact)] {
+        let reach_pitch = -mix(0.25 * clear_bell, 0.92 * arm_scale, contact) * vault_env;
+        let reach_roll = side * mix(0.26 * clear_bell + 0.10, 0.18, contact);
+        let elbow_flex = -mix(0.65 * clear_bell + 0.18, 0.24, contact) * vault_env;
+        let wrist_pitch = mix(-0.08, 0.52, contact) * vault_env;
+
+        set_arm_chain(
+            &mut pose,
+            q_upper_chest_w,
+            side,
+            0.0,
+            side * 0.08 * contact,
+            reach_pitch,
+            -side * 0.10 * contact,
+            reach_roll,
+            elbow_flex,
+            wrist_pitch,
+        );
+    }
+
+    let (final_pose, out_l, out_r) = if params.left {
+        (mirror_pose_x(&pose), right_hand_contact, left_hand_contact)
+    } else {
+        (pose, left_hand_contact, right_hand_contact)
+    };
+
+    VaultSample {
+        pose: final_pose,
+        style,
+        duration_s,
+        travel_m,
+        obstacle_z_m,
+        left_hand_contact: out_l,
+        right_hand_contact: out_r,
+        apex_height_m,
+    }
+}
