@@ -23,7 +23,7 @@ fn solve(
     mut schedule: Option<course::Schedule>,
 ) -> Result<Vec<Pose51>, &'static str> {
     let (mut a, mut rng, t) = timeline::decode(frames, kind, seed, left, schedule.as_mut())?;
-    let mut p = pose::render(&mut a, &mut rng, &t, schedule.as_ref());
+    let mut p = pose::render(&mut a, &mut rng, &t, schedule.as_ref())?;
     p.copy_within(PAD..PAD + frames.len(), 0);
     p.truncate(frames.len());
     if p.iter().any(|p| p.forward_kinematics().is_none()) {

@@ -169,7 +169,7 @@ pub(super) fn decode(
             let power = match kind {
                 Some(Gait::Sprint) => smoother(v, 0.64, 2.85),
                 None => {
-                    let nodes = &schedule.as_ref().unwrap().nodes;
+                    let nodes = &schedule.as_ref().ok_or("missing route schedule")?.nodes;
                     pchip(nodes.len(), |k| nodes[k], t[i]) * smoother(f.speed, 0.64, 2.85)
                 }
                 _ => 0.,
@@ -182,7 +182,7 @@ pub(super) fn decode(
             let (j, u) = linear(&speeds, v);
             let cad = mix(stats[0], mix(goals[j], goals[j + 1], u), 0.44 * power)
                 * (1. + 0.85 * (low[i] + high[i]));
-            Step {
+            Ok(Step {
                 frame: f,
                 pace: v,
                 change: Default::default(),
@@ -201,9 +201,9 @@ pub(super) fn decode(
                 hip_pitch: -0.042 + 0.146 * run,
                 bias: 0.,
                 steer: Default::default(),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, &str>>()?;
     if let Some(c) = schedule.as_deref_mut() {
         super::changes::clock(&mut a, c, &t, left)?;
     } else {
@@ -262,7 +262,7 @@ pub(super) fn decode(
         super::steering::apply(&mut a);
     }
     if let Some(c) = schedule {
-        super::changes::coordinate(&mut a, c, &t, seed);
+        super::changes::coordinate(&mut a, c, &t, seed)?;
     }
     Ok((a, rng, t))
 }

@@ -35,8 +35,10 @@ fn main() {
         "route" => {
             let levels: Vec<_> = serde_json::from_value(req["levels"].clone()).unwrap();
             let turns: Vec<_> = serde_json::from_value(req["turns"].clone()).unwrap();
-            let p = stride::route(&levels, &turns, 0.66, 244, req["lead"] == "left").unwrap();
-            json!({"poses":rows(&p),"frames":stride::course::route(&levels,&turns,0.66).unwrap()})
+            let sharpness = req["sharpness"].as_f64().unwrap_or(0.66);
+            let seed = u32::try_from(req["seed"].as_u64().unwrap_or(244)).unwrap();
+            let p = stride::route(&levels, &turns, sharpness, seed, req["lead"] == "left").unwrap();
+            json!({"poses":rows(&p),"frames":stride::course::route(&levels,&turns,sharpness).unwrap()})
         }
         "model" => {
             let ctx = serde_json::from_value(req["context"].clone()).unwrap();

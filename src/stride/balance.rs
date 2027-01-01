@@ -231,14 +231,18 @@ pub(super) fn solve(a: &mut [Step], feet: &mut [Vec<Foot>; 2], world: &[[Q; 51]]
         }
     }
 }
-pub(super) fn flight(a: &[Step], poses: &mut [Pose51]) {
+pub(super) fn flight(a: &[Step], poses: &mut [Pose51]) -> Result<(), &'static str> {
     let n = a.len();
     let mut band = vec![[0.; 3]; n];
     let mut rhs = vec![0.; n];
     let samples: Vec<_> = poses
         .iter()
-        .map(|p| crate::check::support(p.forward_kinematics().unwrap()))
-        .collect();
+        .map(|p| {
+            p.forward_kinematics()
+                .map(crate::check::support)
+                .ok_or("invalid flight pose")
+        })
+        .collect::<Result<_, _>>()?;
     let damping = (0.021 * HZ).powi(2);
     for i in 0..n {
         let sigma = 0.0002 + 0.0038 * smoother(samples[i].1, 0.002, 0.017);
@@ -266,4 +270,5 @@ pub(super) fn flight(a: &[Step], poses: &mut [Pose51]) {
     for (p, x) in poses.iter_mut().zip(rhs) {
         p.root_pos.y += 0.014 * (x / 0.014).tanh();
     }
+    Ok(())
 }

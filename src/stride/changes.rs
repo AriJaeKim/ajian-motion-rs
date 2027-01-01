@@ -114,7 +114,10 @@ pub(super) fn clock(
     for stop in &mut c.stops {
         let before = stop.before.map(|i| &c.ramps[i]);
         let after = stop.after.map(|i| &c.ramps[i]);
-        stop.sign = before.map_or_else(|| -after.unwrap().sign, |r| r.sign);
+        stop.sign = before
+            .map(|r| r.sign)
+            .or_else(|| after.map(|r| -r.sign))
+            .ok_or("stop without a ramp")?;
         stop.width = 0.182 * (1. + 0.106 * before.map_or(0., |r| r.drive));
         stop.bias = before.map_or(0.068, |r| 0.063 + 0.092 * r.drive);
         if let (Some(l), Some(r)) = (before, after) {
@@ -245,7 +248,12 @@ impl Event {
 fn window(x: f64, a: f64, b: f64, c: f64, d: f64) -> f64 {
     ease(x, a, b) * (1. - ease(x, c, d))
 }
-pub(super) fn coordinate(a: &mut [Step], c: &Schedule, t: &[f64], seed: u64) {
+pub(super) fn coordinate(
+    a: &mut [Step],
+    c: &Schedule,
+    t: &[f64],
+    seed: u64,
+) -> Result<(), &'static str> {
     let n = t.len();
     let model = Stance::new(seed);
     let events: Vec<_> = c
@@ -405,7 +413,17 @@ pub(super) fn coordinate(a: &mut [Step], c: &Schedule, t: &[f64], seed: u64) {
         offsets[i] = [sway, depth];
         for st in &c.stops {
             if st.warm > 0.0001 {
-                carry(s, c, st, time, &mut offsets[i]);
+                let (Some(before), Some(after)) = (st.before, st.after) else {
+                    return Err("missing stop transition");
+                };
+                carry(
+                    s,
+                    &c.ramps[before],
+                    &c.ramps[after],
+                    st,
+                    time,
+                    &mut offsets[i],
+                );
             }
         }
     }
@@ -421,11 +439,10 @@ pub(super) fn coordinate(a: &mut [Step], c: &Schedule, t: &[f64], seed: u64) {
         };
         s.root = s.frame.path + ry(s.h) * V::new(offset(0), 0., offset(1));
     }
+    Ok(())
 }
 
-fn carry(s: &mut Step, c: &Schedule, st: &Stop, time: f64, offset: &mut [f64; 2]) {
-    let i = &c.ramps[st.before.unwrap()];
-    let j = &c.ramps[st.after.unwrap()];
+fn carry(s: &mut Step, i: &Ramp, j: &Ramp, st: &Stop, time: f64, offset: &mut [f64; 2]) {
     let z = smoother(time, i.time - 0.025, j.time + 0.012);
     let gate = window(
         time,

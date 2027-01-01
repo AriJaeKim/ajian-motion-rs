@@ -20,11 +20,7 @@ pub fn rocker(p: f64, b: f64) -> (f64, f64) {
         0.05 * co + 0.104 * si + 0.023 * cb + 0.012 * sb,
         0.05 * co + 0.104 * si + 0.020 * cb + 0.055 * sb,
     ];
-    let height = h
-        .into_iter()
-        .reduce(|a, b| a + soft(b - a, 0.00145))
-        .unwrap()
-        + 0.001;
+    let height = h[1..].iter().fold(h[0], |a, b| a + soft(b - a, 0.00145)) + 0.001;
     (
         height,
         mix(

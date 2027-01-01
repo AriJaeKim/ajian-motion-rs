@@ -118,7 +118,7 @@ pub(super) fn render(
     rng: &mut Noise,
     t: &[f64],
     schedule: Option<&super::course::Schedule>,
-) -> Vec<Pose51> {
+) -> Result<Vec<Pose51>, &'static str> {
     let mut world = vec![[Q::IDENTITY; 51]; a.len()];
     feet::solve(a, &mut world, schedule);
     torso(a, &mut world, rng, t);
@@ -150,7 +150,7 @@ pub(super) fn render(
         })
         .collect();
     if a.iter().any(|s| s.power > 0.) {
-        balance::flight(a, &mut poses);
+        balance::flight(a, &mut poses)?;
     }
-    poses
+    Ok(poses)
 }

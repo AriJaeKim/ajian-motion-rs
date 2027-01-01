@@ -23,7 +23,11 @@ pub fn plan_scene(cues: &[Cue], events: &[MotionEvent]) -> Result<Vec<Decision>,
                 } => Side::Right,
                 _ => return None,
             };
-            Some((side, e.at as f64, e.at as f64 + e.duration as f64))
+            // Recover the scene's decimal timestamps before adding them. Widening
+            // binary f32 values directly can move an endpoint past an adjacent cue.
+            let decimal = |v: f32| v.to_string().parse::<f64>().unwrap_or(f64::NAN);
+            let at = decimal(e.at);
+            Some((side, at, at + decimal(e.duration)))
         })
         .collect();
     plan(cues, &busy, Side::Right)
@@ -129,7 +133,11 @@ pub fn overlay(poses: &mut [Pose51], seconds: f64, plan: &[Decision]) -> Result<
         if let Some((prev, bits)) = previous {
             for (j, q) in p.rotations.iter().enumerate() {
                 if (bits | mask) & (1 << j) != 0
-                    && q.dot(prev.rotations[j]).abs() < 15f64.to_radians().cos()
+                    && unit(*q)
+                        .ok_or("invalid pose")?
+                        .dot(unit(prev.rotations[j]).ok_or("invalid pose")?)
+                        .abs()
+                        < 15f64.to_radians().cos()
                 {
                     return Err("joint turns too quickly, lengthen affected event");
                 }

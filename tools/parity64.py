@@ -91,8 +91,8 @@ def overlay(cues, reserved=(), poses=None):
     return m, delta, d
 
 
-def route(levels, turns=(), lead="right"):
-    recipe = dict(levels=levels, turns=list(turns), lead=lead)
+def route(levels, turns=(), lead="right", sharpness=0.66, seed=244):
+    recipe = dict(levels=levels, turns=list(turns), lead=lead, sharpness=sharpness, seed=seed)
     ref = stride.route(recipe)
     out = rust("route", **recipe)
     d = difference(out["poses"], ref["poses"])
@@ -114,6 +114,7 @@ def main():
     ]]
     turns = [[0., 0.], [0.5, 15.], [1., 55.]]
     routes = [
+        route([[1.2, 0.5], [3.2, 0.7]], sharpness=0.35, seed=17),
         route([[1.2, 0.5], [3.2, 0.7]]),
         route([[0, 0.35], [1.2, 1], [0, 0.5]], lead="left"),
         route([[0, 0.4], [3.4, 1], [0, 0.6]]),

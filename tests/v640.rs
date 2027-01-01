@@ -179,3 +179,52 @@ fn checker_reads_named_props_and_rejects_bad_row_lengths() {
     assert!(report.starts_with(&name));
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
+
+#[test]
+fn subnormal_heading_interval_is_rejected() {
+    let levels = [(1.2, 0.5), (5.0, 0.7)];
+    let turns = [(0.0, 0.0), (1e-310, 1.0)];
+    assert!(stride::route(&levels, &turns, 0.66, 244, false).is_err());
+}
+
+#[test]
+fn overlay_turn_limit_is_scale_invariant() {
+    let plan = plan_scene(&[beat()], &[]).unwrap();
+    let wrist = palm(Side::Right);
+    for scale in [0.5, 2.0] {
+        let mut poses = vec![Pose51::default(); 121];
+        for p in &mut poses {
+            p.rotations[wrist] = glam::DQuat::IDENTITY * scale;
+        }
+        let mut jump = poses.clone();
+        let first = (0..121)
+            .find(|&i| plan[0].sample(Side::Right, i as f64 / 60.).is_some())
+            .unwrap();
+        jump[first - 1].rotations[wrist] = glam::DQuat::from_rotation_x(1.) * scale;
+        overlay(&mut poses, 2., &plan).unwrap();
+        assert!(overlay(&mut jump, 2., &plan).is_err());
+    }
+}
+
+#[test]
+fn adjacent_scene_reservation_allows_right_hand() {
+    let event = MotionEvent {
+        at: 0.2,
+        duration: 1.,
+        kind: EventKind::Rotate {
+            joint: JointId::RightHand,
+            xyz: [5., 0., 0.],
+        },
+    };
+    for (at, expected) in [(1.2, Choice::Launch), (1.199, Choice::Blocked)] {
+        let cue = Cue {
+            at,
+            side: Hand::Right,
+            ..beat()
+        };
+        assert_eq!(
+            plan_scene(&[cue], std::slice::from_ref(&event)).unwrap()[0].choice,
+            expected
+        );
+    }
+}

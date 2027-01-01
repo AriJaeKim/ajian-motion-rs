@@ -73,7 +73,12 @@ fn integrate(f: &mut [Frame]) -> Result<(), &'static str> {
         let a = i.saturating_sub(1);
         let b = (i + 1).min(f.len() - 1);
         let rate = (f[b].heading - f[a].heading).abs() * HZ / (b - a) as f64;
-        if rate > 3.13 || rate * f[i].speed > 9.3 {
+        if !rate.is_finite()
+            || !f[i].heading.is_finite()
+            || !f[i].speed.is_finite()
+            || rate > 3.13
+            || rate * f[i].speed > 9.3
+        {
             return Err("turn too sharp");
         }
         if i > 0 {
@@ -176,11 +181,15 @@ pub(super) fn schedule(
         return Err("invalid route");
     }
     for (i, &(x, h)) in turns.iter().enumerate() {
-        if !(0.0..=1.).contains(&x)
-            || !(-720.0..=720.).contains(&h)
-            || (i > 0 && turns[i - 1].0 >= x)
-        {
+        if !(0.0..=1.).contains(&x) || !(-720.0..=720.).contains(&h) {
             return Err("invalid headings");
+        }
+        if i > 0 {
+            let (prev, angle) = turns[i - 1];
+            let dt = x - prev;
+            if dt < f64::MIN_POSITIVE || !((h - angle) / dt).is_finite() {
+                return Err("invalid heading interval");
+            }
         }
     }
     let mut ramps = Vec::new();
