@@ -6,6 +6,9 @@ engine from Ajian-Motion/ajian-motion (https://github.com/Ajian-Motion/ajian-mot
 The stride implementation, fitted model/stride-v1.npz parameters, motion checker
 and conversational hand gestures follow the same upstream MIT license at
 v6.4.0 (73f579e6e436990937cc557ed9128f97de1f97cf).
+The analytical procedural full-body skills (`skills::{kin, stairs, jump, vault,
+recovery}`) follow the same upstream MIT license at
+v6.5.0 (bbd381aa89e019cecd084bd8466a87fe00a6977e).
 No proprietary character models, binary .ajian assets, or non-MIT viewer files
 are included in this repository.
 

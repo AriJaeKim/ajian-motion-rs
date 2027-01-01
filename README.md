@@ -4,7 +4,7 @@ Rust port of Ajian Motion's MIT procedural humanoid motion engine from [Ajian-Mo
 
 ## Scope & License Boundary
 
-- **MIT engine and fitted stride parameters:** `stride`, `conversational_hands`, `gesture_pose`, `check`, `rig`, `gait`, `balance`, `gestures`, `compose` (single-time pose evaluator), `retarget` (VRM 1.0 with optional finger bones), and right-handed `bvh` export.
+- **MIT engine and fitted stride parameters:** `stride`, `skills::{kin, stairs, jump, vault, recovery}`, `conversational_hands`, `gesture_pose`, `check`, `rig`, `gait`, `balance`, `gestures`, `compose` (single-time pose evaluator), `retarget` (VRM 1.0 with optional finger bones), and right-handed `bvh` export.
 - **Strictly excluded:** No third-party character assets, binary `.ajian` files, `Start.html`, or non-MIT viewers.
 - Zero per-frame heap allocations on real-time evaluation paths; no Python/NumPy/SciPy runtime required.
 
@@ -54,6 +54,6 @@ The comparison covers inference, seeded gaits and turns, routed transitions, ges
 
 ## Attribution
 
-Ported from the MIT-licensed Python engine in `Ajian-Motion/ajian-motion` ([v6.4.0 / 73f579e](https://github.com/Ajian-Motion/ajian-motion/tree/73f579e6e436990937cc557ed9128f97de1f97cf)). See `LICENSE` and `NOTICE`.
+Ported from the MIT-licensed Python engine in `Ajian-Motion/ajian-motion` ([v6.4.0 / 73f579e](https://github.com/Ajian-Motion/ajian-motion/tree/73f579e6e436990937cc557ed9128f97de1f97cf) and [v6.5.0 / bbd381aa](https://github.com/Ajian-Motion/ajian-motion/tree/bbd381aa89e019cecd084bd8466a87fe00a6977e)). See `LICENSE` and `NOTICE`.
 
 The digit adapter and checker follow the [public MIT changes through 094e335ac1](https://github.com/Ajian-Motion/ajian-motion/compare/26c7e24d6d...094e335ac1).
