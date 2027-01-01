@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::rig::orient_yzx;
 use crate::skills::kin::{
-    ease, eval_hermite, mirror_pose_x, mix, sanitize_f32, set_arm_chain, set_leg_chain,
-    set_midline_chain, smoother,
+    ease, eval_hermite, mirror_pose_x, mix, sanitize_f32, set_arm_chain, set_midline_chain,
+    smoother, solve_leg_ik,
 };
 use crate::types::{DEFAULT_HIPS_Y_M, Pose};
 
@@ -223,20 +223,14 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
         hip_y -= 0.041 * (-((u_clamped - 0.64) / 0.19).powi(2)).exp();
     }
 
-    // C1 Hermite forward Z trajectory matching `vault12.py::schedule` / `curve_root` velocities.
-    let step_v = travel_m / duration_s;
-    let a0 = (v * (0.741 + 0.16 * drive)).clamp(2.018, 4.852);
-    let a1 = (exit_v * (0.708 + 0.14 * drive)).clamp(1.94, 4.64);
-    let launch_v = (0.67 * a0 + 0.33 * step_v).clamp(1.946, 4.65);
-    let catch_v = (0.69 * a1 + 0.31 * step_v).clamp(1.943, 4.65);
-    let zv0 = 0.42 * launch_v + 0.58 * step_v;
-    let zv1 = 0.53 * catch_v + 0.47 * step_v;
+    // C1 Hermite forward Z trajectory with exact entry velocity `v` at `u = 0` (`t = 0`)
+    // and exact exit velocity `exit_v` at `u = 1` (`t = duration_s`).
     let half_d = 0.5 * duration_s;
     let z_knots = [
-        (-half_d, -half_d * launch_v, launch_v),
-        (0.0, 0.0, zv0),
-        (duration_s, travel_m, zv1),
-        (duration_s + half_d, travel_m + half_d * catch_v, catch_v),
+        (-half_d, -half_d * v, v),
+        (0.0, 0.0, v),
+        (duration_s, travel_m, exit_v),
+        (duration_s + half_d, travel_m + half_d * exit_v, exit_v),
     ];
     let root_z = eval_hermite(t, &z_knots);
 
@@ -303,7 +297,10 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
     let q_head_w = orient_yzx(0.10 * vault_env, -trunk_yaw * 0.3, -trunk_roll * 0.5);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // Legs fold tightly over the obstacle lip with outward hip abduction (`+side` splays outward).
+    // Legs solved with IK across the entire `u ∈ [-0.5, 1.5]` window: grounded on approach and
+    // landing (`y >= 0`) and smoothly lifted with outward knee splay during obstacle clearance.
+    let excess_y = hip_y - (DEFAULT_HIPS_Y_M - 0.02);
+    let height_follow_lift = 0.5 * (excess_y + (excess_y * excess_y + 0.0016).sqrt()) * vault_env;
     for side in [-1.0_f32, 1.0_f32] {
         let lead_phase = if side < 0.0 {
             smoother(u_clamped, 0.101, 0.46) * (1.0 - smoother(u_clamped, 0.646, 1.023))
@@ -311,20 +308,22 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
             smoother(u_clamped, 0.391, 0.639) * (1.0 - smoother(u_clamped, 0.817, 1.032))
         };
         let tuck = mix(clear_bell, lead_phase, if idx == 1 { 0.25 } else { 0.65 });
-        let thigh_pitch = -(0.55 + 0.65 * tuck) * vault_env;
-        let knee_flex = ((0.60 + 1.15 * tuck) * vault_env).clamp(0.0, 2.25);
-        let hip_abduction = side * (0.08 + 0.18 * tuck * if idx == 1 { 0.5 } else { 1.0 });
-        let foot_pitch = (0.35 * tuck) * vault_env;
+        let ankle_x = hip_x + side * (0.095 + 0.08 * tuck);
+        let ankle_z = root_z - 0.10 * tuck + side * 0.05 * (1.0 - clear_bell) * vault_env;
+        let lift_m = (0.28 + 0.22 * threshold) * clear_bell + height_follow_lift;
+        let pole_outward_x = 0.14 + 0.28 * tuck * if idx == 1 { 0.7 } else { 1.0 };
+        let foot_pitch = 0.32 * clear_bell;
 
-        set_leg_chain(
+        solve_leg_ik(
             &mut pose,
             q_hips,
             side,
-            thigh_pitch,
-            trunk_yaw * 0.35,
-            hip_abduction,
-            knee_flex,
+            (ankle_x, ankle_z),
+            0.0,
+            lift_m,
+            pole_outward_x,
             foot_pitch,
+            trunk_yaw * 0.35 + side * 0.06,
             0.0,
         );
     }

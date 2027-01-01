@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::rig::orient_yzx;
 use crate::skills::kin::{
-    ease, eval_hermite, mix, sanitize_f32, set_arm_chain, set_midline_chain, smoother, solve_leg_ik,
+    ease, eval_hermite, mix, sanitize_f32, set_arm_chain, set_midline_chain, smooth_max,
+    smooth_min, smoother, solve_leg_ik,
 };
 use crate::types::{DEFAULT_HIPS_Y_M, Pose};
 
@@ -302,7 +303,8 @@ pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
 
     for side in [-1.0_f32, 1.0_f32] {
         let ankle_x = side * (0.095 + 0.015 * weight);
-        let ankle_z = smooth_z + side * stride_split_z;
+        // Feet remain planted at 0 / distance on the ground and track smoothly under the pelvis in flight.
+        let ankle_z = mix(smooth_z, root_z, airborne) + side * stride_split_z;
         let foot_pitch = (0.36 * air_bell) * weight;
         let toe_pitch = (-0.25 * ease(t, -0.08, 0.02) * (1.0 - ease(t, 0.08, 0.20))) * weight;
         let pole_outward_x = 0.12 + 0.06 * load_bump + 0.06 * land_bump;
@@ -322,6 +324,7 @@ pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
     }
 
     // Arm countermovement (`jump12.py::spring` `lift` style).
+    // Bound amplitude via smooth_min/smooth_max before envelope so high arm/energy never kinks C1.
     let up_knots = [
         (-0.68, -0.08, 0.0),
         (-0.477, 0.095, 0.0),
@@ -335,11 +338,12 @@ pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
         (touch + 0.477, -0.15, 0.0),
         (touch + 0.681, -0.071, 0.0),
     ];
-    let arm_up = eval_hermite(t, &up_knots) * arm_scale * weight;
+    let raw_arm_up = eval_hermite(t, &up_knots) * arm_scale;
+    let bounded_arm_up = smooth_min(smooth_max(raw_arm_up, -1.1, 0.12), 2.2, 0.12) * weight;
     let elbow_bend = (0.35 + 0.32 * load_bump + 0.35 * land_bump + 0.20 * air_bell) * weight;
 
     for side in [-1.0_f32, 1.0_f32] {
-        let upper_pitch = -arm_up.clamp(-1.1, 2.2);
+        let upper_pitch = -bounded_arm_up;
         let upper_roll = side * (0.14 + 0.14 * airborne);
         set_arm_chain(
             &mut pose,

@@ -269,9 +269,24 @@ pub(crate) fn set_midline_chain(
     (q_hips, q_upper_chest_w)
 }
 
+/// C∞-smooth upper bound (`smooth_max(a, b, k) >= max(a, b)` for `k > 0`).
+#[inline]
+pub(crate) fn smooth_max(a: f32, b: f32, k: f32) -> f32 {
+    let d = a - b;
+    0.5 * (a + b + (d * d + k * k).sqrt())
+}
+
+/// C∞-smooth lower bound (`smooth_min(a, b, k) <= min(a, b)` for `k > 0`).
+#[inline]
+pub(crate) fn smooth_min(a: f32, b: f32, k: f32) -> f32 {
+    let d = a - b;
+    0.5 * (a + b - (d * d + k * k).sqrt())
+}
+
 /// Solves a single leg chain (`UpperLeg -> LowerLeg -> Foot -> Toe`) via analytical two-bone IK
 /// against a world-space ankle target so grounded feet stay above `floor_y` without floor
-/// penetration. Outward knee splay is controlled by `pole_outward_x >= 0`.
+/// penetration. Uses C1-smooth floor bounds and reach soft-clamping so neither foot-pitch
+/// crossings nor straight-leg limits introduce interior angular-velocity jumps.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn solve_leg_ik(
@@ -309,20 +324,27 @@ pub(crate) fn solve_leg_ik(
     let toe_rest = rig.offset(toe);
 
     let q_foot_w = orient_yzx(foot_pitch, foot_yaw, 0.0);
-    // Ensure neither ankle nor pitched toe dips below `floor_y`.
+    // C1-smooth upper bound ensures neither ankle nor pitched toe dips below `floor_y`.
     let toe_dy = (q_foot_w * toe_rest).y;
-    let min_ankle_y = floor_y + DEFAULT_ANKLE_HEIGHT_M.max(-toe_dy + 0.005);
-    let ankle_target = Vec3::new(ankle_xz.0, min_ankle_y + lift_m.max(0.0), ankle_xz.1);
+    let min_ankle_y = floor_y + smooth_max(DEFAULT_ANKLE_HEIGHT_M, -toe_dy + 0.005, 0.006);
+    let lift = smooth_max(lift_m, 0.0, 0.003);
+    let raw_target = Vec3::new(ankle_xz.0, min_ankle_y + lift, ankle_xz.1);
 
     let hip_world = pose.root_pos + q_hips * hip_off;
-    let pole = Vec3::new(side * pole_outward_x.max(0.0), 0.0, 1.0);
-    let (knee_world, ankle_solved) = solve_two_bone_positions(
-        hip_world,
-        ankle_target,
-        pole,
-        thigh_rest.length(),
-        shin_rest.length(),
-    );
+    let upper_len = thigh_rest.length();
+    let lower_len = shin_rest.length();
+    // Smoothly soft-clamp distance strictly inside `(min_span, max_span)` so
+    // `solve_two_bone_positions` never hits its hard straight-leg clamp.
+    let delta = raw_target - hip_world;
+    let dist = (delta.length_squared() + 1e-8).sqrt();
+    let max_reach = upper_len + lower_len - 0.012;
+    let min_reach = (upper_len - lower_len).abs() + 0.06;
+    let soft_dist = smooth_max(smooth_min(dist, max_reach, 0.03), min_reach, 0.03);
+    let ankle_target = hip_world + delta * (soft_dist / dist);
+
+    let pole = Vec3::new(side * smooth_max(pole_outward_x, 0.0, 0.01), 0.0, 1.0);
+    let (knee_world, ankle_solved) =
+        solve_two_bone_positions(hip_world, ankle_target, pole, upper_len, lower_len);
 
     let thigh_dir = knee_world - hip_world;
     let shin_dir = ankle_solved - knee_world;
@@ -336,51 +358,6 @@ pub(crate) fn solve_leg_ik(
     pose.set_rot(lower, q_upper_w.conjugate() * q_lower_w);
     pose.set_rot(foot, q_lower_w.conjugate() * q_foot_w);
     pose.set_rot(toe, Quat::from_rotation_x(toe_pitch));
-}
-
-/// Sets a single leg chain (`UpperLeg -> LowerLeg -> Foot -> Toe`) from world thigh pitch,
-/// hip yaw, outward hip abduction (`+side * angle` splays outward), knee flexion (`>= 0`),
-/// world foot pitch, and toe dorsiflexion. Used for airborne obstacle clearance.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub(crate) fn set_leg_chain(
-    pose: &mut Pose,
-    q_hips: Quat,
-    side: f32,
-    thigh_pitch: f32,
-    hip_yaw: f32,
-    hip_abduction: f32,
-    knee_flex: f32,
-    foot_pitch: f32,
-    toe_pitch: f32,
-) {
-    let (upper, lower, foot, toe) = if side < 0.0 {
-        (
-            JointId::LeftUpperLeg,
-            JointId::LeftLowerLeg,
-            JointId::LeftFoot,
-            JointId::LeftToe,
-        )
-    } else {
-        (
-            JointId::RightUpperLeg,
-            JointId::RightLowerLeg,
-            JointId::RightFoot,
-            JointId::RightToe,
-        )
-    };
-    let q_upper_w = orient_yzx(thigh_pitch, hip_yaw, hip_abduction);
-    let q_upper_local = q_hips.conjugate() * q_upper_w;
-    let q_lower_local = Quat::from_rotation_x(knee_flex.max(0.0));
-    let q_lower_w = sanitize_quat(q_upper_w * q_lower_local);
-    let q_foot_w = orient_yzx(foot_pitch, hip_yaw, 0.0);
-    let q_foot_local = q_lower_w.conjugate() * q_foot_w;
-    let q_toe_local = Quat::from_rotation_x(toe_pitch);
-
-    pose.set_rot(upper, q_upper_local);
-    pose.set_rot(lower, q_lower_local);
-    pose.set_rot(foot, q_foot_local);
-    pose.set_rot(toe, q_toe_local);
 }
 
 /// Sets a single arm chain (`Shoulder -> UpperArm -> LowerArm -> Hand`) from clavicle lift,

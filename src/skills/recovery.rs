@@ -43,9 +43,10 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
     let u01 = sanitize_f32(u, 0.0, 0.0, 1.0);
 
     // Upstream `balance12.py` intensity & C1-smooth load envelope.
+    // Smooth signed turn factor vanishes at `yaw_delta == 0` so there is zero lateral pop.
     let strength = ease(speed, 0.23, 2.66);
     let turn_mag = (yaw_delta.abs() / PI).clamp(0.0, 1.0);
-    let turn_sign = if yaw_delta >= 0.0 { 1.0_f32 } else { -1.0_f32 };
+    let signed_turn = (yaw_delta / 0.35).tanh();
     let effort = (0.267 + 0.45 * strength + 0.36 * turn_mag).clamp(0.0, 1.08);
 
     // Smooth C1 load envelope vanishing with zero derivative at u = 0 and u = 1.
@@ -58,19 +59,22 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
 
     // Pelvis drop, braking lean, and lateral banking into the reversal turn.
     let hip_drop = -(0.032 * effort + 0.095 * strength * (0.4 + 0.6 * turn_mag)) * load;
-    let lat_shift = turn_sign * (0.024 + 0.055 * strength * turn_mag) * load;
+    let lat_shift = signed_turn * (0.024 + 0.055 * strength * turn_mag) * load;
     let fwd_shift = (0.021 + 0.047 * strength) * (1.0 - 0.5 * turn_mag) * load * react_pos;
     let pelvis_offset = Vec3::new(lat_shift, hip_drop, fwd_shift);
 
-    let trunk_pitch = ((0.12 + 0.34 * strength + 0.14 * turn_mag) * load
-        + 0.08 * strength * react * load)
-        .clamp(-0.423, 0.905);
-    let trunk_roll = (-turn_sign * (0.08 + 0.22 * strength * turn_mag) * load).clamp(-0.45, 0.45);
-    let trunk_yaw = (yaw_delta * 0.38 * load).clamp(-0.75, 0.75);
-    let hip_pitch = (trunk_pitch * 0.706 - 0.021 * load).clamp(-0.30, 0.60);
+    // Clamp amplitudes BEFORE multiplying by `load` so interior clamps never break C1.
+    let trunk_pitch_base = (0.12 + 0.34 * strength + 0.14 * turn_mag).clamp(-0.35, 0.72);
+    let trunk_pitch = (trunk_pitch_base + 0.08 * strength * react) * load;
+    let trunk_roll_amp = (-signed_turn * (0.08 + 0.22 * strength * turn_mag)).clamp(-0.45, 0.45);
+    let trunk_roll = trunk_roll_amp * load;
+    let trunk_yaw_amp = (yaw_delta * 0.38).clamp(-0.75, 0.75);
+    let trunk_yaw = trunk_yaw_amp * load;
+    let hip_pitch = trunk_pitch * 0.706 - 0.021 * load;
     let hip_yaw = trunk_yaw * 0.55;
-    let head_yaw = (yaw_delta * 0.52 * load).clamp(-0.92, 0.92);
-    let head_pitch = (0.444 * trunk_pitch * 0.6 + 0.05 * load).clamp(-0.30, 0.45);
+    let head_yaw_amp = (yaw_delta * 0.52).clamp(-0.92, 0.92);
+    let head_yaw = head_yaw_amp * load;
+    let head_pitch = 0.444 * trunk_pitch * 0.6 + 0.05 * load;
 
     let mut pose = Pose {
         root_pos: Vec3::new(0.0, DEFAULT_HIPS_Y_M, 0.0) + pelvis_offset,
@@ -82,12 +86,12 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
     let q_head_w = orient_yzx(head_pitch, head_yaw, -trunk_roll * 0.649);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // IK-grounded bracing stance with outward knee splay.
+    // IK-grounded bracing stance smoothly interpolated by `signed_turn` with outward knee splay.
     for side in [-1.0_f32, 1.0_f32] {
-        let is_brace = (side * turn_sign) > 0.0;
-        let brace_gain = if is_brace { 1.15 } else { 0.80 };
+        let brace_w = 0.5 * (1.0 + side * signed_turn);
+        let brace_gain = mix(0.80, 1.15, brace_w);
         let ankle_x = side * (0.095 + 0.045 * turn_mag * brace_gain * load);
-        let ankle_z = if is_brace { 0.045 } else { -0.035 } * strength * load;
+        let ankle_z = mix(-0.035, 0.045, brace_w) * strength * load;
         let pole_outward_x = 0.14 + 0.10 * turn_mag * brace_gain * load;
 
         solve_leg_ik(
@@ -104,14 +108,15 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
         );
     }
 
-    // Counterweight arms (`balance12.py::response_arms`): outer arm raises/abducts for balance.
+    // Counterweight arms (`balance12.py::response_arms`) smoothly weighted by `signed_turn`.
     for side in [-1.0_f32, 1.0_f32] {
-        let is_counter = (side * turn_sign) < 0.0;
-        let out = if is_counter { 0.34 } else { 0.18 };
-        let upper_pitch = (if is_counter { -0.35 } else { 0.18 } * (0.5 + 0.5 * strength) * load)
-            .clamp(-1.0, 0.8);
+        let counter_w = 0.5 * (1.0 - side * signed_turn);
+        let out = mix(0.18, 0.34, counter_w);
+        let upper_pitch_amp =
+            (mix(0.18, -0.35, counter_w) * (0.5 + 0.5 * strength)).clamp(-1.0, 0.8);
+        let upper_pitch = upper_pitch_amp * load;
         let upper_roll = side * (0.10 + out * (0.4 + 0.6 * strength) * load);
-        let elbow_flex = -(0.28 + 0.42 * strength * if is_counter { 0.7 } else { 1.1 }) * load;
+        let elbow_flex = -(0.28 + 0.42 * strength * mix(1.1, 0.7, counter_w)) * load;
 
         set_arm_chain(
             &mut pose,

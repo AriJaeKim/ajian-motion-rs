@@ -164,11 +164,12 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
             * (1.0 - ease(frac, 0.228 + 0.102 * run, 0.479 + 0.224 * run));
         let contact = (1.0 - strike).clamp(0.0, 1.0);
 
-        // C1-smooth riser clearance loft (`sin^2(PI * go)` has zero slope at go = 0 and go = 1).
-        let clearance = abs_rise + 0.01018 + 0.035 * run;
+        // Clamp clearance amplitude before multiplying by the smooth envelope so interior
+        // clamps never break C1 continuity (even at `skip = 2, rise = ±0.232`).
+        let clearance = (abs_rise + 0.01018 + 0.035 * run).clamp(0.0, 0.441);
         let sin_go = (PI * go).sin();
         let bell = sin_go * sin_go;
-        let loft = (clearance * (0.45 + 0.55 * bell) * strike).clamp(0.0, 0.441);
+        let loft = clearance * (0.45 + 0.55 * bell) * strike;
 
         if side < 0.0 {
             left_lift = loft;
@@ -214,7 +215,8 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
             (phi + PI).rem_euclid(TAU)
         };
         let sin_arm = arm_phi.sin();
-        let upper_pitch = (0.08 + 0.34 * arm_phi.cos() * arm_amp).clamp(-1.22, 0.73);
+        let pitch_amp = (0.34 * arm_amp).clamp(0.0, 0.65);
+        let upper_pitch = 0.08 + pitch_amp * arm_phi.cos();
         let upper_roll = side * (0.14 + 0.07 * slope_ratio + 0.04 * sin_arm * sin_arm);
         let upper_yaw = -side * (0.08 - 0.10 * arm_phi.cos()) * arm_amp;
         let elbow_flex = -(0.38 + 0.45 * run + 0.22 * (1.0 - arm_phi.cos()) * 0.5) * emphasis;

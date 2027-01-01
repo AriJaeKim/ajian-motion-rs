@@ -738,3 +738,160 @@ fn dense_sweep_unit_quaternion_norms_across_all_skills() {
         assert_pose_valid(&sample_crouch_move(0.9, u).pose, "sweep crouch");
     }
 }
+
+#[test]
+fn vault_exact_entry_and_exit_velocities_and_full_range_fk_grounding() {
+    let rig = RestRig::default();
+    let eps = 1.0e-3_f32;
+
+    for style in [VaultStyle::Single, VaultStyle::Double, VaultStyle::Seat] {
+        for height_m in [0.657_f32, 0.866, 1.078] {
+            let params = VaultParams {
+                style,
+                height_m,
+                speed_mps: 3.85,
+                exit_speed_mps: 4.65,
+                ..VaultParams::default()
+            };
+            let d = sample_vault(&params, 0.0).duration_s;
+
+            // Exact entry velocity d(root_z)/dt == speed_mps at u = 0.
+            let z_pre = sample_vault(&params, -eps).pose.root_pos.z;
+            let z_post = sample_vault(&params, eps).pose.root_pos.z;
+            let v_entry = (z_post - z_pre) / (2.0 * eps * d);
+            assert!(
+                (v_entry - params.speed_mps).abs() < 1e-2,
+                "vault {style:?} h={height_m} entry vel {v_entry:.4} != {}",
+                params.speed_mps
+            );
+
+            // Exact exit velocity d(root_z)/dt == exit_speed_mps at u = 1.
+            let z_e_pre = sample_vault(&params, 1.0 - eps).pose.root_pos.z;
+            let z_e_post = sample_vault(&params, 1.0 + eps).pose.root_pos.z;
+            let v_exit = (z_e_post - z_e_pre) / (2.0 * eps * d);
+            assert!(
+                (v_exit - params.exit_speed_mps).abs() < 1e-2,
+                "vault {style:?} h={height_m} exit vel {v_exit:.4} != {}",
+                params.exit_speed_mps
+            );
+
+            // Full u in [-0.5, 1.5] FK floor clearance sweep: feet & toes stay y >= -0.002 m.
+            for i in 0..=40 {
+                let u = -0.5 + 2.0 * (i as f32 / 40.0);
+                let sample = sample_vault(&params, u);
+                let (wp, _) = forward_kinematics(&rig, &sample.pose);
+                for j in [
+                    JointId::LeftFoot,
+                    JointId::RightFoot,
+                    JointId::LeftToe,
+                    JointId::RightToe,
+                ] {
+                    assert!(
+                        wp[j as usize].y >= -0.002,
+                        "vault {style:?} h={height_m} u={u:.3} {j:?} penetrated floor: y={}",
+                        wp[j as usize].y
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dense_interior_c1_sweeps_and_reversal_zero_yaw_continuity() {
+    let eps = 5.0e-4_f32;
+
+    // 1. Default Spring, Stride, and max-arm/energy Jump across dense interior sweep.
+    for params in [
+        JumpParams::default(),
+        JumpParams {
+            kind: JumpKind::Stride,
+            height_m: 0.30,
+            drop_m: 0.45,
+            speed_mps: 4.5,
+            ..JumpParams::default()
+        },
+        JumpParams {
+            kind: JumpKind::Spring,
+            height_m: 0.349,
+            arm: 1.26,
+            energy: 1.32,
+            ..JumpParams::default()
+        },
+    ] {
+        let d = flight_duration_s(&params);
+        for i in 0..=24 {
+            let t = -0.50 + (i as f32 / 24.0) * (d + 1.0);
+            assert_c1_continuous(
+                |x| sample_jump(&params, x).pose,
+                t,
+                eps,
+                0.25,
+                0.65,
+                "dense jump C1",
+            );
+        }
+    }
+
+    // 2. Reversal with extreme yaw_delta = 3.1 across dense interior u sweep,
+    //    plus zero-pop continuity across yaw_delta == 0.
+    for i in 1..24 {
+        let u = i as f32 / 24.0;
+        assert_c1_continuous(
+            |x| sample_reversal(4.2, 3.1, x).pose,
+            u,
+            eps,
+            0.25,
+            0.65,
+            "dense reversal yaw=3.1 C1",
+        );
+    }
+    let rev_pos = sample_reversal(3.0, 1e-4, 0.35);
+    let rev_neg = sample_reversal(3.0, -1e-4, 0.35);
+    let (dp_zero, da_zero) = max_pose_delta(&rev_pos.pose, &rev_neg.pose);
+    assert!(
+        dp_zero < 1e-3 && da_zero < 1e-2,
+        "reversal yaw==0 pop detected: dp={dp_zero}, da={da_zero}"
+    );
+
+    // 3. Stairs at extreme skip=2, rise=±0.232 across dense phase sweep.
+    for rise_m in [0.232_f32, -0.232_f32] {
+        let sp = StairParams {
+            skip: 2,
+            rise_m,
+            run_blend: 0.6,
+            emphasis: 1.3,
+            ..StairParams::default()
+        };
+        for i in 0..24 {
+            let ph = i as f32 / 24.0;
+            assert_c1_continuous(
+                |x| sample_stair_phase(&sp, x).pose,
+                ph,
+                eps,
+                0.25,
+                0.65,
+                "dense stairs skip=2 C1",
+            );
+        }
+    }
+
+    // 4. Vault dense interior C1 sweep across u in [-0.45, 1.45].
+    let vp = VaultParams {
+        style: VaultStyle::Double,
+        speed_mps: 3.9,
+        exit_speed_mps: 4.7,
+        ..VaultParams::default()
+    };
+    for i in 0..=24 {
+        let u = -0.45 + 1.9 * (i as f32 / 24.0);
+        assert_c1_continuous(
+            |x| sample_vault(&vp, x).pose,
+            u,
+            eps,
+            0.25,
+            0.65,
+            "dense vault C1",
+        );
+    }
+}
