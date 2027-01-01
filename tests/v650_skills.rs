@@ -780,9 +780,21 @@ fn vault_exact_entry_and_exit_velocities_and_full_range_fk_grounding() {
                     params.exit_speed_mps
                 );
 
-                // Full u in [-0.5, 1.5] FK floor clearance & obstacle-top clearance sweep.
-                for i in 0..=40 {
-                    let u = -0.5 + 2.0 * (i as f32 / 40.0);
+                // Full u in [-0.5, 1.5] FK floor clearance, ankle+toe obstacle-top clearance,
+                // endpoint grounding (`|ankle_y - 0.075| <= 0.003 m`), and peak leg angular
+                // velocity (`<= 25 rad/s`, no knee whip).
+                let steps = 80usize;
+                let du = 2.0 / steps as f32;
+                let dt = du * d;
+                let mut prev_pose: Option<Pose> = None;
+                let leg_joints = [
+                    JointId::LeftUpperLeg,
+                    JointId::LeftLowerLeg,
+                    JointId::RightUpperLeg,
+                    JointId::RightLowerLeg,
+                ];
+                for i in 0..=steps {
+                    let u = -0.5 + du * i as f32;
                     let sample = sample_vault(&params, u);
                     let (wp, _) = forward_kinematics(&rig, &sample.pose);
                     for j in [
@@ -791,23 +803,44 @@ fn vault_exact_entry_and_exit_velocities_and_full_range_fk_grounding() {
                         JointId::LeftToe,
                         JointId::RightToe,
                     ] {
+                        let p = wp[j as usize];
                         assert!(
-                            wp[j as usize].y >= -0.002,
+                            p.y >= -0.002,
                             "vault {style:?} h={height_m} v={speed_mps} u={u:.3} {j:?} penetrated floor: y={}",
-                            wp[j as usize].y
+                            p.y
                         );
-                    }
-                    for ankle in [JointId::LeftFoot, JointId::RightFoot] {
-                        let p = wp[ankle as usize];
                         if (p.z - obs_z).abs() <= half_depth {
                             assert!(
                                 p.y >= height_m,
-                                "vault {style:?} h={height_m} v={speed_mps} u={u:.3} {ankle:?} clipped obstacle top: y={:.4} < {height_m:.4} at z={:.4} (obs_z={obs_z:.4})",
+                                "vault {style:?} h={height_m} v={speed_mps} u={u:.3} {j:?} clipped obstacle top: y={:.4} < {height_m:.4} at z={:.4} (obs_z={obs_z:.4})",
                                 p.y,
                                 p.z
                             );
                         }
                     }
+                    if i == 0 || i == steps {
+                        for ankle in [JointId::LeftFoot, JointId::RightFoot] {
+                            let err = (wp[ankle as usize].y - DEFAULT_ANKLE_HEIGHT_M).abs();
+                            assert!(
+                                err <= 0.003,
+                                "vault {style:?} h={height_m} v={speed_mps} endpoint u={u:.1} {ankle:?} floated: y={:.5} (err={err:.5})",
+                                wp[ankle as usize].y
+                            );
+                        }
+                    }
+                    if let Some(prev) = prev_pose {
+                        for lj in leg_joints {
+                            let qa = prev.rotations[lj as usize];
+                            let qb = qtime_sign_continuity(qa, sample.pose.rotations[lj as usize]);
+                            let dq = qa.conjugate() * qb;
+                            let omega = 2.0 * Vec3::new(dq.x, dq.y, dq.z).length() / dt;
+                            assert!(
+                                omega <= 25.0,
+                                "vault {style:?} h={height_m} v={speed_mps} u={u:.3} {lj:?} angular vel {omega:.2} rad/s > 25 rad/s"
+                            );
+                        }
+                    }
+                    prev_pose = Some(sample.pose);
                 }
             }
         }
@@ -818,14 +851,23 @@ fn vault_exact_entry_and_exit_velocities_and_full_range_fk_grounding() {
 fn two_sided_planted_ankle_height_and_support_weight_c1() {
     let rig = RestRig::default();
 
-    // Neutral reversal (u = 0), neutral crouch (crouch_01 = 0), and jump at rest (t = -1.0)
-    // must keep both ankles within 3 mm of DEFAULT_ANKLE_HEIGHT_M (0.075 m) without floating.
+    // Neutral reversal (u = 0), neutral crouch (crouch_01 = 0), jump at rest (t = -1.0),
+    // and vault approach/landing endpoints (u = -0.5, 1.5) must keep both ankles within
+    // 3 mm of DEFAULT_ANKLE_HEIGHT_M (0.075 m) without floating.
     for (label, pose) in [
         ("neutral reversal", sample_reversal(2.5, 1.0, 0.0).pose),
         ("neutral crouch", sample_crouch_move(0.0, 0.25).pose),
         (
             "jump at rest",
             sample_jump(&JumpParams::default(), -1.0).pose,
+        ),
+        (
+            "vault approach u=-0.5",
+            sample_vault(&VaultParams::default(), -0.5).pose,
+        ),
+        (
+            "vault landing u=1.5",
+            sample_vault(&VaultParams::default(), 1.5).pose,
         ),
     ] {
         let (wp, _) = forward_kinematics(&rig, &pose);

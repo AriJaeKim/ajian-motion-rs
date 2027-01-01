@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::rig::{DEFAULT_ANKLE_HEIGHT_M, orient_yzx};
 use crate::skills::kin::{
     ease, eval_hermite, mirror_pose_x, mix, sanitize_f32, set_arm_chain, set_midline_chain,
-    smooth_max, smoother, solve_leg_ik,
+    smoother, solve_leg_ik,
 };
 use crate::types::{DEFAULT_HIPS_Y_M, Pose};
 
@@ -182,12 +182,14 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
     }
     let obstacle_z_m = divider * travel_m;
 
-    // Pelvis apex & C1 Hermite vertical trajectory from `vault12.py::curve_root`.
+    // Pelvis apex & C1 Hermite vertical trajectory from `vault12.py::curve_root`,
+    // with apex clearance >= h + 0.36 m so hip-relative leg tuck clears both ankles and toes
+    // above `height_m` while keeping hip-to-ankle span >= 0.30 m and leg velocity < 25 rad/s.
     let threshold = ((h - 0.666) / 0.378).clamp(0.0, 1.0);
-    let mut apex_height_m = (h + [0.332_f32, 0.333, 0.133][idx] + 0.025 * (energy - 1.0))
-        .max([1.122_f32, 1.137, 0.983][idx]);
+    let mut apex_height_m =
+        (h + [0.36_f32, 0.36, 0.36][idx] + 0.025 * (energy - 1.0)).max([1.14_f32, 1.15, 1.08][idx]);
     if params.exchange {
-        apex_height_m = (h + 0.109).max(0.884);
+        apex_height_m = (h + 0.36).max(1.08);
     }
 
     let t = u_clamped * duration_s;
@@ -297,13 +299,15 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
     let q_head_w = orient_yzx(0.10 * vault_env, -trunk_yaw * 0.3, -trunk_roll * 0.5);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // Legs solved with IK across the entire `u ∈ [-0.5, 1.5]` window: grounded on approach and
-    // landing (`y >= 0`) and lifted smoothly above `height_m + 0.065` across the obstacle Z
-    // footprint with outward knee splay.
-    let excess_y = hip_y - (DEFAULT_HIPS_Y_M - 0.02);
-    let height_follow_lift = 0.5 * (excess_y + (excess_y * excess_y + 0.0016).sqrt()) * vault_env;
-    let obs_half = 0.5 * b + 0.08;
-    let obs_clear_amp = (h + 0.055 - DEFAULT_ANKLE_HEIGHT_M).max(0.0);
+    // Legs solved with IK across the entire `u ∈ [-0.5, 1.5]` window. Expressing tucked ankle
+    // height relative to `hip_y` (`hip_y - mix(0.835, 0.14, obs_u_env)`) cancels pelvis vertical
+    // velocity from the knee bend so leg angular velocity stays well under 25 rad/s across all
+    // 27 style × height × speed cases, while both ankles and toes clear `height_m` over the
+    // obstacle and `vault_env` guarantees `lift_m == 0` at `u = -0.5` and `u = 1.5`.
+    let obs_u_env = ease(u_clamped, -0.35, 0.25) * (1.0 - ease(u_clamped, 0.75, 1.35));
+    let hip_to_ankle_y = mix(DEFAULT_HIPS_Y_M - DEFAULT_ANKLE_HEIGHT_M, 0.14, obs_u_env);
+    let raw_lift = (hip_y - hip_to_ankle_y) - DEFAULT_ANKLE_HEIGHT_M;
+    let lift_m = vault_env * (0.5 * (raw_lift + (raw_lift * raw_lift + 0.0004).sqrt()));
     for side in [-1.0_f32, 1.0_f32] {
         let lead_phase = if side < 0.0 {
             smoother(u_clamped, 0.101, 0.46) * (1.0 - smoother(u_clamped, 0.646, 1.023))
@@ -311,16 +315,14 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
             smoother(u_clamped, 0.391, 0.639) * (1.0 - smoother(u_clamped, 0.817, 1.032))
         };
         let tuck = mix(clear_bell, lead_phase, if idx == 1 { 0.25 } else { 0.65 });
-        let ankle_x = hip_x + side * (0.095 + 0.08 * tuck);
-        let ankle_z = root_z - 0.10 * tuck + side * 0.05 * (1.0 - clear_bell) * vault_env;
-        let dz_obs = ankle_z - obstacle_z_m;
-        let dist_obs_z = (dz_obs * dz_obs + 1.0e-3).sqrt();
-        let over_obs = 1.0 - smoother(dist_obs_z, obs_half, obs_half + 0.65);
-        let obs_lift = obs_clear_amp * over_obs * vault_env;
-        let bell_lift = (0.28 + 0.22 * threshold) * clear_bell + height_follow_lift;
-        let lift_m = smooth_max(bell_lift, obs_lift, 0.06);
+        let raw_z = root_z - 0.05 * tuck + side * 0.04 * (1.0 - clear_bell) * vault_env;
+
+        // Route ankles outward & slightly aft during obstacle crossing so hip-to-ankle span
+        // stays >= 0.30 m even on tall vaults (zero knee whip) and toes clear the front lip.
+        let ankle_x = hip_x + side * (0.095 + 0.10 * tuck + 0.14 * obs_u_env);
+        let ankle_z = raw_z - 0.16 * obs_u_env;
         let pole_outward_x = 0.14 + 0.28 * tuck * if idx == 1 { 0.7 } else { 1.0 };
-        let foot_pitch = 0.32 * clear_bell;
+        let foot_pitch = 0.10 * clear_bell * (1.0 - 0.8 * obs_u_env);
 
         solve_leg_ik(
             &mut pose,
