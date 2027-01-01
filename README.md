@@ -1,6 +1,6 @@
-# ajian-motion-rs
+# Ajian Motion RS Realtime Engine
 
-Rust port of Ajian Motion's MIT procedural humanoid motion engine from [Ajian-Motion/ajian-motion](https://github.com/Ajian-Motion/ajian-motion).
+Zero-allocation realtime procedural humanoid motion engine in Rust (`ajian-motion` crate), ported from the MIT procedural motion engine in [Ajian-Motion/ajian-motion](https://github.com/Ajian-Motion/ajian-motion). Designed for deterministic, fixed-storage per-frame pose evaluation, fitted stride inference, analytical full-body skills, and conversational hand gestures with no Python/NumPy/SciPy runtime dependency.
 
 ## Scope & License Boundary
 

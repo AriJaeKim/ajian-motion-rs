@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Python-to-Rust parity fixture generator for AriJaeKim/ajian-motion-rs (MIT).
+"""Python-to-Rust parity fixture generator for AriJaeKim/ajian-motion-rs-realtime-engine (MIT).
 
 Reads public MIT scene recipes (`{"label", "seconds", "events"}`) and/or public
 MIT example pose clips (`{"duration", "poses"}`) from an `ajian-motion` checkout

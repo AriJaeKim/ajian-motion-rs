@@ -3,8 +3,8 @@ name = "ajian-motion"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Rust humanoid motion with fitted stride generation and allocation-free pose sampling"
-repository = "https://github.com/AriJaeKim/ajian-motion-rs"
+description = "Ajian Motion RS Realtime Engine: zero-allocation realtime procedural humanoid motion, fitted strides, and pose sampling"
+repository = "https://github.com/AriJaeKim/ajian-motion-rs-realtime-engine"
 keywords = ["animation", "procedural", "humanoid", "gait", "bvh"]
 categories = ["game-development", "graphics", "mathematics"]
 
