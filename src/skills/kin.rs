@@ -326,20 +326,20 @@ pub(crate) fn solve_leg_ik(
     let q_foot_w = orient_yzx(foot_pitch, foot_yaw, 0.0);
     // C1-smooth upper bound ensures neither ankle nor pitched toe dips below `floor_y`.
     let toe_dy = (q_foot_w * toe_rest).y;
-    let min_ankle_y = floor_y + smooth_max(DEFAULT_ANKLE_HEIGHT_M, -toe_dy + 0.005, 0.006);
-    let lift = smooth_max(lift_m, 0.0, 0.003);
+    let min_ankle_y = floor_y + smooth_max(DEFAULT_ANKLE_HEIGHT_M, -toe_dy + 0.005, 0.004);
+    let lift = smooth_max(lift_m, 0.0, 0.001);
     let raw_target = Vec3::new(ankle_xz.0, min_ankle_y + lift, ankle_xz.1);
 
     let hip_world = pose.root_pos + q_hips * hip_off;
     let upper_len = thigh_rest.length();
     let lower_len = shin_rest.length();
-    // Smoothly soft-clamp distance strictly inside `(min_span, max_span)` so
-    // `solve_two_bone_positions` never hits its hard straight-leg clamp.
+    // Tightly soft-clamp distance inside `(min_span, max_span)` so neutral standing (~0.835 m)
+    // stays within 1-2 mm of `DEFAULT_ANKLE_HEIGHT_M` while never hitting the hard IK clamp.
     let delta = raw_target - hip_world;
     let dist = (delta.length_squared() + 1e-8).sqrt();
-    let max_reach = upper_len + lower_len - 0.012;
-    let min_reach = (upper_len - lower_len).abs() + 0.06;
-    let soft_dist = smooth_max(smooth_min(dist, max_reach, 0.03), min_reach, 0.03);
+    let max_reach = upper_len + lower_len - 0.0012;
+    let min_reach = (upper_len - lower_len).abs() + 0.04;
+    let soft_dist = smooth_max(smooth_min(dist, max_reach, 0.0035), min_reach, 0.01);
     let ankle_target = hip_world + delta * (soft_dist / dist);
 
     let pole = Vec3::new(side * smooth_max(pole_outward_x, 0.0, 0.01), 0.0, 1.0);

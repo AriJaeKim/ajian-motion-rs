@@ -50,8 +50,9 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
     let effort = (0.267 + 0.45 * strength + 0.36 * turn_mag).clamp(0.0, 1.08);
 
     // Smooth C1 load envelope vanishing with zero derivative at u = 0 and u = 1.
+    // Clamp amplitude before multiplying by `load` so `support_weight` has no interior clamp.
     let load = smoother(u01, 0.0, 0.22) * (1.0 - smoother(u01, 0.62, 1.0));
-    let support_weight = (load * effort).clamp(0.0, 1.0);
+    let support_weight = load * effort.clamp(0.0, 1.0);
     let react =
         (-((u01 - 0.34) / 0.193).powi(2)).exp() - 0.409 * (-((u01 - 0.68) / 0.255).powi(2)).exp();
     // C∞-smooth positive ramp replacing `react.max(0.0)`.
