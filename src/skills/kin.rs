@@ -1,5 +1,6 @@
 //! Core analytical kinematics, easing, orientation frames, quaternion sign continuity,
-//! and finiteness sanitizers ported from Ajian Motion `v6.5.0` `skills65/engine/kin12.py`.
+//! two-bone leg grounding IK, and finiteness sanitizers ported from Ajian Motion `v6.5.0`
+//! `skills65/engine/kin12.py`.
 //!
 //! Coordinate frame: metres, `+Y` up, `+Z` forward, `+X` actor right.
 
@@ -7,7 +8,7 @@ use core::f32::consts::{PI, TAU};
 
 use glam::{Mat3, Quat, Vec3};
 
-use crate::rig::orient_yzx;
+use crate::rig::{DEFAULT_ANKLE_HEIGHT_M, RestRig, orient_yzx, solve_two_bone_positions};
 use crate::types::{JointId, Pose};
 
 /// Clamps `value` into `[min, max]`, substituting `default` when `value` is non-finite.
@@ -29,36 +30,65 @@ pub fn sanitize_f32(value: f32, default: f32, min: f32, max: f32) -> f32 {
     raw.clamp(lo, hi)
 }
 
+/// Overflow-safe normalization for arbitrary finite [`Vec3`] (handles components up to `f32::MAX`).
+#[inline]
+fn try_normalize_vec3(v: Vec3) -> Option<Vec3> {
+    if !v.is_finite() {
+        return None;
+    }
+    let scale = v.x.abs().max(v.y.abs()).max(v.z.abs());
+    if scale <= 1e-6 {
+        return None;
+    }
+    let s = v / scale;
+    let len = s.length();
+    if len.is_finite() && len > 1e-6 {
+        Some(s / len)
+    } else {
+        None
+    }
+}
+
+/// Overflow-safe normalization for arbitrary finite [`Quat`] (handles components up to `f32::MAX`).
+#[inline]
+fn try_normalize_quat(q: Quat) -> Option<Quat> {
+    if !q.is_finite() {
+        return None;
+    }
+    let scale = q.x.abs().max(q.y.abs()).max(q.z.abs()).max(q.w.abs());
+    if scale <= 1e-6 {
+        return None;
+    }
+    let sx = q.x / scale;
+    let sy = q.y / scale;
+    let sz = q.z / scale;
+    let sw = q.w / scale;
+    let len = (sx * sx + sy * sy + sz * sz + sw * sw).sqrt();
+    if len.is_finite() && len > 1e-6 {
+        Some(Quat::from_xyzw(sx / len, sy / len, sz / len, sw / len))
+    } else {
+        None
+    }
+}
+
 /// Returns a unit-length [`Vec3`] or `fallback` (normalized, or [`Vec3::Z`]) when `v` is
-/// zero-length or non-finite.
+/// zero-length or non-finite. Overflow-safe for arbitrarily large finite inputs.
 #[inline]
 pub fn sanitize_unit_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
-    if v.is_finite() {
-        let len_sq = v.length_squared();
-        if len_sq > 1e-12 {
-            return v / len_sq.sqrt();
-        }
+    if let Some(u) = try_normalize_vec3(v) {
+        return u;
     }
-    if fallback.is_finite() {
-        let len_sq = fallback.length_squared();
-        if len_sq > 1e-12 {
-            return fallback / len_sq.sqrt();
-        }
+    if let Some(u) = try_normalize_vec3(fallback) {
+        return u;
     }
     Vec3::Z
 }
 
 /// Returns a normalized unit [`Quat`], falling back to [`Quat::IDENTITY`] if `q` is
-/// non-finite or near-zero.
+/// non-finite or near-zero. Overflow-safe for arbitrarily large finite inputs.
 #[inline]
 pub fn sanitize_quat(q: Quat) -> Quat {
-    if q.is_finite() {
-        let len_sq = q.length_squared();
-        if len_sq > 1e-12 {
-            return q / len_sq.sqrt();
-        }
-    }
-    Quat::IDENTITY
+    try_normalize_quat(q).unwrap_or(Quat::IDENTITY)
 }
 
 /// Linear ramp clamped to `[0, 1]` matching `kin12.py::lin`.
@@ -111,20 +141,13 @@ pub fn wrap_pi(rad: f32) -> f32 {
 /// Shortest-arc unit quaternion rotating direction `from` onto `to`, matching `kin12.py::align`.
 ///
 /// Handles antiparallel vectors deterministically by rotating `PI` around an axis orthogonal
-/// to `from` chosen from the smallest-magnitude cardinal axis. Degenerate or non-finite inputs
-/// return [`Quat::IDENTITY`].
+/// to `from` chosen from the smallest-magnitude cardinal axis. Overflow-safe for large finite
+/// vectors; degenerate or non-finite inputs return [`Quat::IDENTITY`].
 #[inline]
 pub fn align_quat(from: Vec3, to: Vec3) -> Quat {
-    if !from.is_finite() || !to.is_finite() {
+    let (Some(a), Some(b)) = (try_normalize_vec3(from), try_normalize_vec3(to)) else {
         return Quat::IDENTITY;
-    }
-    let a_len_sq = from.length_squared();
-    let b_len_sq = to.length_squared();
-    if a_len_sq <= 1e-12 || b_len_sq <= 1e-12 {
-        return Quat::IDENTITY;
-    }
-    let a = from / a_len_sq.sqrt();
-    let b = to / b_len_sq.sqrt();
+    };
     let c = a.dot(b).clamp(-1.0, 1.0);
     if c < -0.999_999 {
         let abs = a.abs();
@@ -146,20 +169,18 @@ pub fn align_quat(from: Vec3, to: Vec3) -> Quat {
 /// up/lateral hint `hint`, matching `kin12.py::frame(z, hint)`.
 ///
 /// Column 2 is `unit(z)`, column 0 is `unit(cross(hint, z))`, column 1 is `cross(z, x)`.
-/// Degenerate or collinear inputs fall back cleanly to an orthogonal cardinal axis.
+/// Overflow-safe for arbitrarily large finite inputs; degenerate or collinear inputs fall back
+/// cleanly to an orthogonal cardinal axis.
 #[inline]
 pub fn frame_from_z_hint(z: Vec3, hint: Vec3) -> Mat3 {
-    if !z.is_finite() || z.length_squared() <= 1e-12 {
+    let Some(z_u) = try_normalize_vec3(z) else {
         return Mat3::IDENTITY;
-    }
-    let z_u = z.normalize();
-    let raw_x = if hint.is_finite() {
-        hint.cross(z_u)
-    } else {
-        Vec3::ZERO
     };
-    let x_u = if raw_x.is_finite() && raw_x.length_squared() > 1e-10 {
-        raw_x.normalize()
+    let raw_x = try_normalize_vec3(hint)
+        .map(|h| h.cross(z_u))
+        .unwrap_or(Vec3::ZERO);
+    let x_u = if let Some(u) = try_normalize_vec3(raw_x) {
+        u
     } else {
         let abs = z_u.abs();
         let fallback_hint = if abs.y <= abs.x && abs.y <= abs.z {
@@ -179,13 +200,11 @@ pub fn frame_from_z_hint(z: Vec3, hint: Vec3) -> Mat3 {
 ///
 /// Normalizes `curr` (falling back to normalized `prev` or [`Quat::IDENTITY`] if degenerate)
 /// and flips its sign when `prev.dot(curr) < 0.0` so consecutive samples stay in the same
-/// hemisphere.
+/// hemisphere. Overflow-safe for large finite inputs.
 #[inline]
 pub fn qtime_sign_continuity(prev: Quat, curr: Quat) -> Quat {
     let p = sanitize_quat(prev);
-    let c = if curr.is_finite() && curr.length_squared() > 1e-12 {
-        curr.normalize()
-    } else {
+    let Some(c) = try_normalize_quat(curr) else {
         return p;
     };
     if p.dot(c) < 0.0 { -c } else { c }
@@ -250,8 +269,78 @@ pub(crate) fn set_midline_chain(
     (q_hips, q_upper_chest_w)
 }
 
+/// Solves a single leg chain (`UpperLeg -> LowerLeg -> Foot -> Toe`) via analytical two-bone IK
+/// against a world-space ankle target so grounded feet stay above `floor_y` without floor
+/// penetration. Outward knee splay is controlled by `pole_outward_x >= 0`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn solve_leg_ik(
+    pose: &mut Pose,
+    q_hips: Quat,
+    side: f32,
+    ankle_xz: (f32, f32),
+    floor_y: f32,
+    lift_m: f32,
+    pole_outward_x: f32,
+    foot_pitch: f32,
+    foot_yaw: f32,
+    toe_pitch: f32,
+) {
+    let rig = RestRig::default();
+    let (upper, lower, foot, toe) = if side < 0.0 {
+        (
+            JointId::LeftUpperLeg,
+            JointId::LeftLowerLeg,
+            JointId::LeftFoot,
+            JointId::LeftToe,
+        )
+    } else {
+        (
+            JointId::RightUpperLeg,
+            JointId::RightLowerLeg,
+            JointId::RightFoot,
+            JointId::RightToe,
+        )
+    };
+
+    let hip_off = rig.offset(upper);
+    let thigh_rest = rig.offset(lower);
+    let shin_rest = rig.offset(foot);
+    let toe_rest = rig.offset(toe);
+
+    let q_foot_w = orient_yzx(foot_pitch, foot_yaw, 0.0);
+    // Ensure neither ankle nor pitched toe dips below `floor_y`.
+    let toe_dy = (q_foot_w * toe_rest).y;
+    let min_ankle_y = floor_y + DEFAULT_ANKLE_HEIGHT_M.max(-toe_dy + 0.005);
+    let ankle_target = Vec3::new(ankle_xz.0, min_ankle_y + lift_m.max(0.0), ankle_xz.1);
+
+    let hip_world = pose.root_pos + q_hips * hip_off;
+    let pole = Vec3::new(side * pole_outward_x.max(0.0), 0.0, 1.0);
+    let (knee_world, ankle_solved) = solve_two_bone_positions(
+        hip_world,
+        ankle_target,
+        pole,
+        thigh_rest.length(),
+        shin_rest.length(),
+    );
+
+    let thigh_dir = knee_world - hip_world;
+    let shin_dir = ankle_solved - knee_world;
+
+    // Align from a yaw-matched neutral frame so knee twist tracks `pole` smoothly without spin.
+    let q_ref = orient_yzx(0.0, foot_yaw, 0.0);
+    let q_upper_w = sanitize_quat(align_quat(q_ref * thigh_rest, thigh_dir) * q_ref);
+    let q_lower_w = sanitize_quat(align_quat(q_upper_w * shin_rest, shin_dir) * q_upper_w);
+
+    pose.set_rot(upper, q_hips.conjugate() * q_upper_w);
+    pose.set_rot(lower, q_upper_w.conjugate() * q_lower_w);
+    pose.set_rot(foot, q_lower_w.conjugate() * q_foot_w);
+    pose.set_rot(toe, Quat::from_rotation_x(toe_pitch));
+}
+
 /// Sets a single leg chain (`UpperLeg -> LowerLeg -> Foot -> Toe`) from world thigh pitch,
-/// hip abduction/yaw, knee flexion (`>= 0`), world foot pitch, and toe dorsiflexion.
+/// hip yaw, outward hip abduction (`+side * angle` splays outward), knee flexion (`>= 0`),
+/// world foot pitch, and toe dorsiflexion. Used for airborne obstacle clearance.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn set_leg_chain(

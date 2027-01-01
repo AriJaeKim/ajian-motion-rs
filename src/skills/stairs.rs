@@ -2,8 +2,8 @@
 //! Ajian Motion `v6.5.0` `skills65/engine/stairs12.py`.
 //!
 //! Evaluates one periodic 2-step stair cycle (`phase` in `[0, 1)`, C1 continuous across
-//! the wrap boundary) with tread/riser clearance, ascent/descent trunk lean, ankle rocker,
-//! and alternating arm counterbalance.
+//! the wrap boundary) with IK-grounded stance feet, tread/riser clearance, ascent/descent
+//! trunk lean, and alternating arm counterbalance.
 
 use core::f32::consts::{PI, TAU};
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rig::orient_yzx;
 use crate::skills::kin::{
-    ease, mix, sanitize_f32, set_arm_chain, set_leg_chain, set_midline_chain, smoother,
+    ease, mix, sanitize_f32, set_arm_chain, set_midline_chain, smoother, solve_leg_ik,
 };
 use crate::types::{DEFAULT_HIPS_Y_M, Pose};
 
@@ -60,9 +60,9 @@ pub struct StairSample {
     pub pose: Pose,
     /// Pelvis offset relative to rest standing hip position `(0, DEFAULT_HIPS_Y_M, 0)`.
     pub pelvis_offset: Vec3,
-    /// Left foot vertical clearance lift above the interpolated stair plane (metres).
+    /// Left foot vertical clearance lift above the support plane (metres).
     pub left_foot_lift_m: f32,
-    /// Right foot vertical clearance lift above the interpolated stair plane (metres).
+    /// Right foot vertical clearance lift above the support plane (metres).
     pub right_foot_lift_m: f32,
     /// Left foot stance lock weight in `[0, 1]`.
     pub left_contact: f32,
@@ -77,7 +77,8 @@ pub struct StairSample {
 /// Evaluates an analytical, zero-allocation stair ascent/descent pose at cycle `phase`.
 ///
 /// `phase` is periodic with period `1.0` (one left step + one right step) and C1 continuous
-/// across `phase = 0.0 == 1.0`. Non-finite inputs are safely sanitized.
+/// across `phase = 0.0 == 1.0`. Planted feet (`contact == 1`) are IK-grounded to the support
+/// plane with zero floor penetration. Non-finite inputs are safely sanitized.
 pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
     let tread = sanitize_f32(params.tread_m, 0.31, 0.249, 0.463);
     let rise = sanitize_f32(params.rise_m, 0.176, -0.232, 0.232);
@@ -114,8 +115,8 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
     // Midline sway, yaw, and roll (odd harmonics negate cleanly across half-cycle).
     let sway_amp = (0.022 + 0.012 * slope_ratio) * (1.0 - 0.25 * run);
     let sway = lead_sign * sway_amp * (phi - 0.15).sin();
-    let vertical_osc = -(0.038 + 0.16 * abs_rise)
-        + (0.018 + 0.045 * abs_rise) * (2.0 * phi - 0.40).cos()
+    let vertical_osc = -(0.045 + 0.14 * abs_rise)
+        + (0.016 + 0.032 * abs_rise) * (2.0 * phi - 0.40).cos()
         - 0.012 * run;
     let shift_z = mix(0.029, 0.085, run) + 0.018 * (2.0 * phi).sin();
 
@@ -125,7 +126,6 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
     let hip_roll = lead_sign * (0.055 + 0.045 * slope_ratio) * (phi + 0.25).sin() * emphasis;
     let chest_yaw = lead_sign * (0.075 + 0.055 * run) * (phi - 0.28).cos() * emphasis;
     let chest_roll = -lead_sign * (0.040 + 0.025 * slope_ratio) * (phi + 0.15).sin() * emphasis;
-    // Eyes look down slightly at upcoming treads (more when descending).
     let head_pitch = if ascending {
         (0.10 + 0.18 * slope_ratio).clamp(-0.021, 0.421)
     } else {
@@ -143,32 +143,31 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
     let q_head_w = orient_yzx(head_pitch, head_yaw, -chest_roll * 0.4);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // Per-leg analytical swing and riser-clearance trajectory matching `stairs12.py::stair_foot`.
+    // Per-leg IK-grounded swing and riser-clearance trajectory matching `stairs12.py::stair_foot`.
     let mut left_lift = 0.0_f32;
     let mut right_lift = 0.0_f32;
     let mut left_contact = 1.0_f32;
     let mut right_contact = 1.0_f32;
 
     for side in [-1.0_f32, 1.0_f32] {
-        // Left foot swings on first half when `left_lead == true`, offset by 0.5 otherwise.
         let half_offset = if (side < 0.0) == params.left_lead {
             0.0_f32
         } else {
             0.5_f32
         };
         let u = (p + half_offset).rem_euclid(1.0);
-        // Map u in [0, 1) to signed fraction in [-1, 1) centered at u = 0.5 (mid-swing at 0.0).
         let frac = 2.0 * u - 1.0;
 
-        // Upstream `stairs12.py::stair_foot` swing progression & strike envelope:
+        // Upstream `stairs12.py::stair_foot` swing progression & strike envelope.
         let go = smoother(frac, -0.54 - 0.192 * run, 0.502 + 0.18 * run);
         let strike = ease(frac, -0.522 - 0.205 * run, -0.193 - 0.074 * run)
             * (1.0 - ease(frac, 0.228 + 0.102 * run, 0.479 + 0.224 * run));
         let contact = (1.0 - strike).clamp(0.0, 1.0);
 
-        // Smooth riser clearance loft (protects tread nosing with upstream 0.009 + 0.00118 margin).
+        // C1-smooth riser clearance loft (`sin^2(PI * go)` has zero slope at go = 0 and go = 1).
         let clearance = abs_rise + 0.01018 + 0.035 * run;
-        let bell = (PI * go).sin().max(0.0);
+        let sin_go = (PI * go).sin();
+        let bell = sin_go * sin_go;
         let loft = (clearance * (0.45 + 0.55 * bell) * strike).clamp(0.0, 0.441);
 
         if side < 0.0 {
@@ -179,46 +178,34 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
             right_contact = contact;
         }
 
-        // Leg kinematics: high hip flexion & knee fold on stair ascent, controlled lowering on descent.
-        // Uses periodic `sin(u * TAU)` for the stance-to-swing sweep so `u = 0 == 1` is C1 continuous.
-        let swing_arc = (PI * go).sin().max(0.0) * strike;
-        let cycle_sweep = (u * TAU).sin();
-        let thigh_pitch = if ascending {
-            -(0.18 + 0.62 * slope_ratio) * swing_arc
-                + (0.24 + 0.16 * slope_ratio) * cycle_sweep * (1.0 - 0.25 * strike)
-        } else {
-            -(0.10 + 0.28 * slope_ratio) * swing_arc + (0.14 + 0.10 * slope_ratio) * cycle_sweep
-        };
-        let knee_flex = if ascending {
-            (0.24 + 0.85 * slope_ratio * swing_arc + 0.28 * contact * slope_ratio)
-                .clamp(0.171, 2.358)
-        } else {
-            (0.22 + 0.52 * slope_ratio * swing_arc + 0.42 * contact * slope_ratio)
-                .clamp(0.171, 2.358)
-        };
+        // Periodic fore-aft foot placement so `u = 0 == 1` is C1 continuous.
+        let stride_half = (0.42 * tread * skip).clamp(0.08, 0.24);
+        let ankle_x = side * (0.090 + 0.014 * strike);
+        let ankle_z = shift_z - stride_half * (u * TAU).sin();
         let foot_pitch = if ascending {
-            (-0.18 * swing_arc + 0.24 * (1.0 - go) * strike).clamp(-0.23, 1.126)
+            (-0.14 * bell + 0.18 * (1.0 - go)) * strike
         } else {
-            (0.26 * swing_arc + 0.14 * contact * slope_ratio).clamp(-0.23, 1.126)
+            0.20 * bell * strike
         };
-        let toe_pitch = (-0.28 * (1.0 - go) * strike).clamp(-0.611, 0.164);
-        let hip_abduction = -side * (0.04 + 0.03 * swing_arc);
-        let hip_yaw_leg = side * (0.06 + 0.03 * run);
+        let toe_pitch = (-0.22 * (1.0 - go) * strike).clamp(-0.611, 0.164);
+        let foot_yaw = side * (0.06 + 0.03 * run);
+        let pole_outward_x = 0.14 + 0.06 * strike;
 
-        set_leg_chain(
+        solve_leg_ik(
             &mut pose,
             q_hips,
             side,
-            thigh_pitch,
-            hip_yaw_leg,
-            hip_abduction,
-            knee_flex,
+            (ankle_x, ankle_z),
+            0.0,
+            loft,
+            pole_outward_x,
             foot_pitch,
+            foot_yaw,
             toe_pitch,
         );
     }
 
-    // Contralateral arm swing with shin-guard lateral clearance (`stairs12.py::guard_shin`).
+    // Contralateral arm swing with C1-smooth shin-guard lateral clearance (`stairs12.py::guard_shin`).
     let arm_amp = (0.70 + 0.35 * speed_norm + 0.20 * run) * emphasis;
     for side in [-1.0_f32, 1.0_f32] {
         let arm_phi = if (side > 0.0) == params.left_lead {
@@ -226,8 +213,9 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
         } else {
             (phi + PI).rem_euclid(TAU)
         };
+        let sin_arm = arm_phi.sin();
         let upper_pitch = (0.08 + 0.34 * arm_phi.cos() * arm_amp).clamp(-1.22, 0.73);
-        let upper_roll = side * (0.14 + 0.07 * slope_ratio + 0.04 * arm_phi.sin().abs());
+        let upper_roll = side * (0.14 + 0.07 * slope_ratio + 0.04 * sin_arm * sin_arm);
         let upper_yaw = -side * (0.08 - 0.10 * arm_phi.cos()) * arm_amp;
         let elbow_flex = -(0.38 + 0.45 * run + 0.22 * (1.0 - arm_phi.cos()) * 0.5) * emphasis;
         let wrist_pitch = -0.06 + 0.08 * (arm_phi - 0.4).cos();
@@ -237,7 +225,7 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
             q_upper_chest_w,
             side,
             -side * 0.06 * arm_phi.cos(),
-            side * 0.03 * arm_phi.sin(),
+            side * 0.03 * sin_arm,
             upper_pitch,
             upper_yaw,
             upper_roll,

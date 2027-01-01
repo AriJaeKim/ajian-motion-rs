@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::rig::orient_yzx;
 use crate::skills::kin::{
-    ease, mix, sanitize_f32, set_arm_chain, set_leg_chain, set_midline_chain, smoother, wrap_pi,
+    ease, mix, sanitize_f32, set_arm_chain, set_midline_chain, smoother, solve_leg_ik, wrap_pi,
 };
 use crate::types::{DEFAULT_HIPS_Y_M, Pose};
 
@@ -42,22 +42,24 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
     let yaw_delta = wrap_pi(yaw_delta_rad);
     let u01 = sanitize_f32(u, 0.0, 0.0, 1.0);
 
-    // Upstream `balance12.py` intensity & smooth load envelope.
+    // Upstream `balance12.py` intensity & C1-smooth load envelope.
     let strength = ease(speed, 0.23, 2.66);
     let turn_mag = (yaw_delta.abs() / PI).clamp(0.0, 1.0);
     let turn_sign = if yaw_delta >= 0.0 { 1.0_f32 } else { -1.0_f32 };
     let effort = (0.267 + 0.45 * strength + 0.36 * turn_mag).clamp(0.0, 1.08);
 
-    // Smooth C1 load envelope vanishing at u = 0 and u = 1.
+    // Smooth C1 load envelope vanishing with zero derivative at u = 0 and u = 1.
     let load = smoother(u01, 0.0, 0.22) * (1.0 - smoother(u01, 0.62, 1.0));
     let support_weight = (load * effort).clamp(0.0, 1.0);
     let react =
         (-((u01 - 0.34) / 0.193).powi(2)).exp() - 0.409 * (-((u01 - 0.68) / 0.255).powi(2)).exp();
+    // C∞-smooth positive ramp replacing `react.max(0.0)`.
+    let react_pos = 0.5 * (react + (react * react + 0.01).sqrt());
 
     // Pelvis drop, braking lean, and lateral banking into the reversal turn.
     let hip_drop = -(0.032 * effort + 0.095 * strength * (0.4 + 0.6 * turn_mag)) * load;
     let lat_shift = turn_sign * (0.024 + 0.055 * strength * turn_mag) * load;
-    let fwd_shift = (0.021 + 0.047 * strength) * (1.0 - 0.5 * turn_mag) * load * react.max(0.0);
+    let fwd_shift = (0.021 + 0.047 * strength) * (1.0 - 0.5 * turn_mag) * load * react_pos;
     let pelvis_offset = Vec3::new(lat_shift, hip_drop, fwd_shift);
 
     let trunk_pitch = ((0.12 + 0.34 * strength + 0.14 * turn_mag) * load
@@ -80,24 +82,24 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
     let q_head_w = orient_yzx(head_pitch, head_yaw, -trunk_roll * 0.649);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // Bracing outside leg absorbs the impulse while inside leg steps into the new direction.
+    // IK-grounded bracing stance with outward knee splay.
     for side in [-1.0_f32, 1.0_f32] {
         let is_brace = (side * turn_sign) > 0.0;
         let brace_gain = if is_brace { 1.15 } else { 0.80 };
-        let thigh_pitch = (-0.28 * brace_gain * (0.4 + 0.6 * strength) * load).clamp(-0.95, 0.55);
-        let knee_flex = ((0.42 + 0.55 * strength) * brace_gain * load).clamp(0.0, 1.85);
-        let hip_abduction = -side * (0.06 + 0.10 * turn_mag * brace_gain) * load;
-        let foot_pitch = (0.14 * load * if is_brace { -1.0 } else { 1.0 }).clamp(-0.35, 0.45);
+        let ankle_x = side * (0.095 + 0.045 * turn_mag * brace_gain * load);
+        let ankle_z = if is_brace { 0.045 } else { -0.035 } * strength * load;
+        let pole_outward_x = 0.14 + 0.10 * turn_mag * brace_gain * load;
 
-        set_leg_chain(
+        solve_leg_ik(
             &mut pose,
             q_hips,
             side,
-            thigh_pitch,
+            (ankle_x, ankle_z),
+            0.0,
+            0.0,
+            pole_outward_x,
+            0.0,
             hip_yaw * 0.5 + side * 0.08 * load,
-            hip_abduction,
-            knee_flex,
-            foot_pitch,
             0.0,
         );
     }
@@ -141,6 +143,7 @@ pub fn sample_reversal(speed_mps: f32, yaw_delta_rad: f32, u: f32) -> RecoverySa
 /// - `crouch_01`: crouch depth in `[0.0, 1.0]` (`0.0` = upright, `1.0` = full low stride at
 ///   `0.583 m` hip height matching `CrouchMove.level`).
 /// - `phase`: periodic 2-step stride phase in `[0.0, 1.0)`, C1 continuous across `0.0 == 1.0`.
+///   Feet are IK-grounded to the floor plane with outward knee clearance.
 pub fn sample_crouch_move(crouch_01: f32, phase: f32) -> RecoverySample {
     let crouch = sanitize_f32(crouch_01, 0.0, 0.0, 1.0);
     let p = if phase.is_finite() {
@@ -176,7 +179,7 @@ pub fn sample_crouch_move(crouch_01: f32, phase: f32) -> RecoverySample {
     let q_head_w = orient_yzx(head_pitch, -trunk_yaw * 0.4, -0.303 * trunk_roll);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // Deeply flexed legs with wide knee clearance (`crouch_move12.py::feet_low`).
+    // IK-grounded flexed legs with outward wide-knee clearance (`crouch_move12.py::feet_low`).
     for side in [-1.0_f32, 1.0_f32] {
         let leg_phi = if side > 0.0 {
             phi
@@ -184,22 +187,24 @@ pub fn sample_crouch_move(crouch_01: f32, phase: f32) -> RecoverySample {
             (phi + PI).rem_euclid(TAU)
         };
         let swing = 0.5 * (1.0 - leg_phi.cos());
-        let thigh_pitch = (-0.62 * crouch - 0.34 * leg_phi.cos() * crouch - 0.16 * swing * crouch)
-            .clamp(-1.45, 0.35);
-        let knee_flex = ((1.05 + 0.52 * swing) * crouch).clamp(0.0, 2.15);
-        let hip_abduction = -side * (0.09 + 0.05 * swing) * crouch;
-        let foot_pitch = (-0.12 + 0.28 * leg_phi.sin()) * crouch;
-        let toe_pitch = (-0.18 * (0.5 + 0.5 * leg_phi.sin())) * crouch;
+        let swing_sq = swing * swing;
+        let lift_m = 0.055 * swing_sq * crouch;
+        let ankle_x = side * (0.095 + 0.032 * crouch);
+        let ankle_z = z_shift - 0.14 * leg_phi.sin() * crouch;
+        let foot_pitch = 0.14 * swing_sq * crouch;
+        let toe_pitch = -0.14 * swing_sq * crouch;
+        let pole_outward_x = 0.16 + 0.22 * crouch;
 
-        set_leg_chain(
+        solve_leg_ik(
             &mut pose,
             q_hips,
             side,
-            thigh_pitch,
-            side * 0.09 * crouch,
-            hip_abduction,
-            knee_flex,
+            (ankle_x, ankle_z),
+            0.0,
+            lift_m,
+            pole_outward_x,
             foot_pitch,
+            side * 0.09 * crouch,
             toe_pitch,
         );
     }
@@ -213,7 +218,8 @@ pub fn sample_crouch_move(crouch_01: f32, phase: f32) -> RecoverySample {
         };
         let hue = (arm_phi - 0.068 * TAU).cos();
         let upper_pitch = (0.14 + 0.28 * hue) * crouch;
-        let upper_roll = side * (0.18 + 0.06 * hue.abs()) * crouch;
+        // C∞-smooth `hue * hue` replaces `hue.abs()` to avoid slope cusps at `hue == 0`.
+        let upper_roll = side * (0.18 + 0.06 * hue * hue) * crouch;
         let elbow_flex = -(0.62 + 0.22 * (1.0 - hue) * 0.5) * crouch;
         let wrist_pitch = -0.05 * crouch;
 

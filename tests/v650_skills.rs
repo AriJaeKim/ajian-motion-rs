@@ -1,10 +1,10 @@
 use core::f32::consts::{PI, TAU};
 
-use ajian_motion::Pose;
+use ajian_motion::rig::{DEFAULT_ANKLE_HEIGHT_M, RestRig, forward_kinematics};
 use ajian_motion::skills::{
     jump::{
-        GRAVITY_MPS2, JumpKind, JumpParams, flight_duration_s, flight_z, sample_jump,
-        timebase_flight_s,
+        GRAVITY_MPS2, JumpKind, JumpParams, ballistic_flight_s, flight_duration_s, flight_z,
+        sample_jump, timebase_bounds_s, timebase_flight_s,
     },
     kin::{
         align_quat, ease, frame_from_z_hint, qtime_sign_continuity, sanitize_f32, sanitize_quat,
@@ -14,6 +14,7 @@ use ajian_motion::skills::{
     stairs::{StairParams, sample_stair_phase},
     vault::{VaultParams, VaultStyle, resolve_style, sample_vault},
 };
+use ajian_motion::{JointId, Pose};
 use glam::{Quat, Vec3};
 
 fn assert_pose_valid(pose: &Pose, label: &str) {
@@ -41,6 +42,47 @@ fn max_pose_delta(a: &Pose, b: &Pose) -> (f32, f32) {
         max_ang = max_ang.max(ang);
     }
     (pos_diff, max_ang)
+}
+
+/// Verifies true C1 continuity by comparing left and right finite-difference derivatives
+/// of `root_pos` and every joint quaternion angular velocity across `t0`.
+fn assert_c1_continuous<F: Fn(f32) -> Pose>(
+    sample: F,
+    t0: f32,
+    eps: f32,
+    max_pos_slope_jump: f32,
+    max_ang_vel_jump: f32,
+    label: &str,
+) {
+    let p_l = sample(t0 - eps);
+    let p_m = sample(t0);
+    let p_r = sample(t0 + eps);
+    assert_pose_valid(&p_l, label);
+    assert_pose_valid(&p_m, label);
+    assert_pose_valid(&p_r, label);
+
+    let vel_l = (p_m.root_pos - p_l.root_pos) / eps;
+    let vel_r = (p_r.root_pos - p_m.root_pos) / eps;
+    let pos_slope_jump = (vel_r - vel_l).length();
+    assert!(
+        pos_slope_jump <= max_pos_slope_jump,
+        "{label} at t={t0}: root_pos slope jump {pos_slope_jump:.4} > {max_pos_slope_jump:.4} (vel_l={vel_l:?}, vel_r={vel_r:?})"
+    );
+
+    for j in 0..JointId::COUNT {
+        let ql = p_l.rotations[j];
+        let qm = qtime_sign_continuity(ql, p_m.rotations[j]);
+        let qr = qtime_sign_continuity(qm, p_r.rotations[j]);
+        let dq_l = ql.conjugate() * qm;
+        let dq_r = qm.conjugate() * qr;
+        let omega_l = Vec3::new(dq_l.x, dq_l.y, dq_l.z) * (2.0 / eps);
+        let omega_r = Vec3::new(dq_r.x, dq_r.y, dq_r.z) * (2.0 / eps);
+        let ang_jump = (omega_r - omega_l).length();
+        assert!(
+            ang_jump <= max_ang_vel_jump,
+            "{label} at t={t0} joint {j}: angular velocity jump {ang_jump:.4} > {max_ang_vel_jump:.4}"
+        );
+    }
 }
 
 #[test]
@@ -82,6 +124,34 @@ fn kin_wrap_pi_and_sanitizers() {
     assert_eq!(sanitize_f32(5.0, 0.5, 0.0, 1.0), 1.0);
     assert_eq!(sanitize_unit_vec3(Vec3::ZERO, Vec3::Y), Vec3::Y);
     assert_eq!(sanitize_quat(Quat::NAN), Quat::IDENTITY);
+}
+
+#[test]
+fn kin_large_finite_inputs_do_not_overflow_normalization() {
+    let huge_v = Vec3::new(3.0e30, 4.0e30, 0.0);
+    let u = sanitize_unit_vec3(huge_v, Vec3::Z);
+    assert!(u.is_finite());
+    assert!((u.length() - 1.0).abs() < 1e-5);
+    assert!((u - Vec3::new(0.6, 0.8, 0.0)).length() < 1e-5);
+
+    let huge_q = Quat::from_xyzw(0.0, 3.0e30, 0.0, 4.0e30);
+    let qn = sanitize_quat(huge_q);
+    assert!(qn.is_finite());
+    assert!((qn.length() - 1.0).abs() < 1e-5);
+    assert!((qn.y - 0.6).abs() < 1e-5 && (qn.w - 0.8).abs() < 1e-5);
+
+    let qa = align_quat(Vec3::new(1.0e30, 0.0, 0.0), Vec3::new(0.0, 2.0e30, 0.0));
+    assert!(qa.is_finite() && (qa.length() - 1.0).abs() < 1e-5);
+    assert!(((qa * Vec3::X) - Vec3::Y).length() < 1e-5);
+
+    let frame = frame_from_z_hint(Vec3::new(0.0, 0.0, 1.0e30), Vec3::new(0.0, 1.0e30, 0.0));
+    assert!(frame.is_finite());
+    assert!((frame.determinant() - 1.0).abs() < 1e-4);
+    assert!((frame.z_axis - Vec3::Z).length() < 1e-5);
+
+    let qcont = qtime_sign_continuity(Quat::IDENTITY, Quat::from_xyzw(0.0, 0.0, 0.0, -1.0e30));
+    assert!(qcont.is_finite() && (qcont.length() - 1.0).abs() < 1e-5);
+    assert!(qcont.w > 0.999);
 }
 
 #[test]
@@ -144,9 +214,14 @@ fn kin_qtime_sign_continuity_keeps_same_hemisphere() {
 #[test]
 fn jump12_ballistic_duration_and_timebase_parity() {
     let spring = JumpParams::default();
-    let expected_spring = 2.0 * (2.0 * 0.192_f32 / GRAVITY_MPS2).sqrt();
-    assert!((flight_duration_s(&spring) - expected_spring).abs() < 1e-6);
-    assert!((timebase_flight_s(&spring) - 24.0 / 60.0).abs() < 1e-6);
+    let expected_raw = 2.0 * (2.0 * 0.192_f32 / GRAVITY_MPS2).sqrt();
+    assert!((ballistic_flight_s(&spring) - expected_raw).abs() < 1e-6);
+    // Frame-quantized at 60 Hz: round(0.395694 * 60) / 60 = 24 / 60 = 0.4 s
+    assert!((flight_duration_s(&spring) - 24.0 / 60.0).abs() < 1e-6);
+    assert_eq!(flight_duration_s(&spring), timebase_flight_s(&spring));
+
+    let (t_min, t_max) = timebase_bounds_s(&spring);
+    assert!(t_min < -1.0 && t_max > 1.5);
 
     let stride = JumpParams {
         kind: JumpKind::Stride,
@@ -156,7 +231,7 @@ fn jump12_ballistic_duration_and_timebase_parity() {
     };
     let expected_stride =
         (2.0 * 0.25_f32 / GRAVITY_MPS2).sqrt() + (2.0 * 0.75_f32 / GRAVITY_MPS2).sqrt();
-    assert!((flight_duration_s(&stride) - expected_stride).abs() < 1e-6);
+    assert!((ballistic_flight_s(&stride) - expected_stride).abs() < 1e-6);
 
     let drop = JumpParams {
         kind: JumpKind::Drop,
@@ -164,7 +239,7 @@ fn jump12_ballistic_duration_and_timebase_parity() {
         ..JumpParams::default()
     };
     let expected_drop = (2.0 * 0.80_f32 / GRAVITY_MPS2).sqrt();
-    assert!((flight_duration_s(&drop) - expected_drop).abs() < 1e-6);
+    assert!((ballistic_flight_s(&drop) - expected_drop).abs() < 1e-6);
 }
 
 #[test]
@@ -189,7 +264,7 @@ fn jump12_flight_z_exact_formula_parity() {
 }
 
 #[test]
-fn jump_c1_continuity_and_apex_across_kinds() {
+fn jump_real_c1_derivative_continuity_across_boundaries() {
     for kind in [JumpKind::Spring, JumpKind::Stride, JumpKind::Drop] {
         let params = JumpParams {
             kind,
@@ -199,26 +274,29 @@ fn jump_c1_continuity_and_apex_across_kinds() {
             ..JumpParams::default()
         };
         let d = flight_duration_s(&params);
-        let dt = 1.0e-3_f32;
+        let eps = 5.0e-4_f32;
         for boundary in [0.0, 0.5 * d, d] {
-            let a = sample_jump(&params, boundary - dt);
-            let b = sample_jump(&params, boundary);
-            let c = sample_jump(&params, boundary + dt);
-            assert_pose_valid(&b.pose, "jump boundary");
-            let (dp_l, da_l) = max_pose_delta(&a.pose, &b.pose);
-            let (dp_r, da_r) = max_pose_delta(&b.pose, &c.pose);
-            assert!(dp_l < 0.02 && dp_r < 0.02, "position jump at {boundary}");
-            assert!(da_l < 0.05 && da_r < 0.05, "rotation jump at {boundary}");
+            assert_c1_continuous(
+                |t| sample_jump(&params, t).pose,
+                boundary,
+                eps,
+                0.25,
+                0.60,
+                "jump C1",
+            );
         }
         let apex = sample_jump(&params, 0.5 * d);
         assert!(apex.airborne > 0.9);
-        assert!((apex.flight_z_m - flight_z(0.5 * d, d, apex.flight_z_m * 2.0)).abs() < 1e-5);
+        if kind == JumpKind::Spring {
+            assert!(apex.hip_height_m > 1.10);
+        } else {
+            assert!(apex.hip_height_m > 0.91 - params.drop_m + 0.15);
+        }
     }
 }
 
 #[test]
 fn vault12_resolve_style_exact_upstream_thresholds() {
-    // height > 0.903 && speed < 3.18 => Seat
     let seat_p = VaultParams {
         height_m: 0.904,
         speed_mps: 3.17,
@@ -228,7 +306,6 @@ fn vault12_resolve_style_exact_upstream_thresholds() {
     };
     assert_eq!(resolve_style(&seat_p), VaultStyle::Seat);
 
-    // Boundary just below height threshold => Double (speed < 3.67)
     let below_seat = VaultParams {
         height_m: 0.902,
         speed_mps: 3.17,
@@ -238,7 +315,6 @@ fn vault12_resolve_style_exact_upstream_thresholds() {
     };
     assert_eq!(resolve_style(&below_seat), VaultStyle::Double);
 
-    // speed > 3.67 && depth < 0.27 => Single
     let single_p = VaultParams {
         height_m: 0.866,
         speed_mps: 3.68,
@@ -248,7 +324,6 @@ fn vault12_resolve_style_exact_upstream_thresholds() {
     };
     assert_eq!(resolve_style(&single_p), VaultStyle::Single);
 
-    // depth >= 0.27 => Double even when speed > 3.67
     let deep_double = VaultParams {
         height_m: 0.866,
         speed_mps: 4.10,
@@ -258,7 +333,6 @@ fn vault12_resolve_style_exact_upstream_thresholds() {
     };
     assert_eq!(resolve_style(&deep_double), VaultStyle::Double);
 
-    // exchange forces Seat regardless of Auto/Single
     let exchange_p = VaultParams {
         style: VaultStyle::Single,
         exchange: true,
@@ -267,7 +341,6 @@ fn vault12_resolve_style_exact_upstream_thresholds() {
     };
     assert_eq!(resolve_style(&exchange_p), VaultStyle::Seat);
 
-    // Explicit non-Auto override respected when exchange == false
     let explicit_double = VaultParams {
         style: VaultStyle::Double,
         speed_mps: 4.5,
@@ -278,7 +351,7 @@ fn vault12_resolve_style_exact_upstream_thresholds() {
 }
 
 #[test]
-fn vault_all_styles_hand_contacts_and_left_mirror() {
+fn vault_all_styles_hand_contacts_exit_speed_and_left_mirror() {
     for style in [VaultStyle::Single, VaultStyle::Double, VaultStyle::Seat] {
         let p = VaultParams {
             style,
@@ -294,6 +367,23 @@ fn vault_all_styles_hand_contacts_and_left_mirror() {
         }
     }
 
+    // Verify `exit_speed_mps` actively drives post-vault forward travel.
+    let slow_exit = sample_vault(
+        &VaultParams {
+            exit_speed_mps: 2.1,
+            ..VaultParams::default()
+        },
+        1.35,
+    );
+    let fast_exit = sample_vault(
+        &VaultParams {
+            exit_speed_mps: 5.0,
+            ..VaultParams::default()
+        },
+        1.35,
+    );
+    assert!(fast_exit.pose.root_pos.z > slow_exit.pose.root_pos.z + 0.15);
+
     let right_v = sample_vault(&VaultParams::default(), 0.42);
     let left_v = sample_vault(
         &VaultParams {
@@ -308,20 +398,24 @@ fn vault_all_styles_hand_contacts_and_left_mirror() {
 }
 
 #[test]
-fn vault_c1_continuity_across_entry_and_exit() {
-    let params = VaultParams {
-        style: VaultStyle::Double,
-        ..VaultParams::default()
-    };
-    let du = 1.0e-3_f32;
-    for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
-        let a = sample_vault(&params, u - du);
-        let b = sample_vault(&params, u);
-        let c = sample_vault(&params, u + du);
-        let (dp1, da1) = max_pose_delta(&a.pose, &b.pose);
-        let (dp2, da2) = max_pose_delta(&b.pose, &c.pose);
-        assert!(dp1 < 0.02 && dp2 < 0.02, "vault pos jump at u={u}");
-        assert!(da1 < 0.05 && da2 < 0.05, "vault rot jump at u={u}");
+fn vault_real_c1_derivative_continuity_across_entry_and_exit() {
+    for style in [VaultStyle::Single, VaultStyle::Double, VaultStyle::Seat] {
+        let params = VaultParams {
+            style,
+            exit_speed_mps: 4.4,
+            ..VaultParams::default()
+        };
+        let eps = 2.0e-3_f32;
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert_c1_continuous(
+                |x| sample_vault(&params, x).pose,
+                u,
+                eps,
+                0.25,
+                1.0,
+                "vault C1",
+            );
+        }
     }
 }
 
@@ -344,7 +438,6 @@ fn stairs_ascent_vs_descent_and_alternating_contacts() {
         "ascending should lean further forward than descending"
     );
 
-    // At phase=0.50 (mid-swing of left when left_lead=true), left lifts while right stays planted.
     let mid_left = sample_stair_phase(&up, 0.50);
     let mid_right = sample_stair_phase(&up, 0.00);
     assert!(mid_left.left_foot_lift_m > 0.10);
@@ -354,7 +447,7 @@ fn stairs_ascent_vs_descent_and_alternating_contacts() {
 }
 
 #[test]
-fn stairs_periodicity_and_c1_wrap_continuity() {
+fn stairs_periodicity_and_real_c1_wrap_continuity() {
     let params = StairParams {
         run_blend: 0.4,
         ..StairParams::default()
@@ -367,15 +460,20 @@ fn stairs_periodicity_and_c1_wrap_continuity() {
     let (dp_n, da_n) = max_pose_delta(&p0.pose, &p_neg.pose);
     assert!(dp_n < 1e-5 && da_n < 1e-5);
 
-    let eps = 1.0e-3_f32;
-    let before = sample_stair_phase(&params, 1.0 - eps);
-    let after = sample_stair_phase(&params, eps);
-    let (dp_w, da_w) = max_pose_delta(&before.pose, &after.pose);
-    assert!(dp_w < 0.01 && da_w < 0.05, "stair wrap discontinuity");
+    for boundary in [0.0, 0.25, 0.5, 0.75] {
+        assert_c1_continuous(
+            |ph| sample_stair_phase(&params, ph).pose,
+            boundary,
+            2.0e-3,
+            0.25,
+            1.0,
+            "stairs C1",
+        );
+    }
 }
 
 #[test]
-fn recovery_reversal_boundaries_and_yaw_symmetry() {
+fn recovery_reversal_boundaries_c1_and_yaw_symmetry() {
     let start = sample_reversal(2.4, 1.2, 0.0);
     let mid_pos = sample_reversal(2.4, 1.2, 0.35);
     let mid_neg = sample_reversal(2.4, -1.2, 0.35);
@@ -388,21 +486,145 @@ fn recovery_reversal_boundaries_and_yaw_symmetry() {
     assert!((mid_pos.trunk_roll_rad + mid_neg.trunk_roll_rad).abs() < 1e-5);
     assert!((mid_pos.trunk_yaw_rad + mid_neg.trunk_yaw_rad).abs() < 1e-5);
     assert_pose_valid(&mid_pos.pose, "reversal mid");
+
+    for u in [0.0, 0.35, 0.62, 1.0] {
+        assert_c1_continuous(
+            |x| sample_reversal(2.4, 1.2, x).pose,
+            u,
+            2.0e-3,
+            0.25,
+            1.0,
+            "reversal C1",
+        );
+    }
 }
 
 #[test]
-fn recovery_crouch_move_depth_and_wrap_continuity() {
+fn recovery_crouch_move_depth_and_real_c1_wrap_continuity() {
     let standing = sample_crouch_move(0.0, 0.25);
     let crouched = sample_crouch_move(1.0, 0.25);
     assert!((standing.pose.root_pos.y - 0.910).abs() < 1e-5);
     assert!((crouched.pose.root_pos.y - 0.583).abs() < 0.02);
     assert!(crouched.trunk_pitch_rad > 0.4);
 
-    let eps = 1.0e-3_f32;
-    let a = sample_crouch_move(0.85, 1.0 - eps);
-    let b = sample_crouch_move(0.85, eps);
-    let (dp, da) = max_pose_delta(&a.pose, &b.pose);
-    assert!(dp < 0.01 && da < 0.05, "crouch wrap discontinuity");
+    for boundary in [0.0, 0.25, 0.5, 0.75] {
+        assert_c1_continuous(
+            |ph| sample_crouch_move(0.85, ph).pose,
+            boundary,
+            2.0e-3,
+            0.25,
+            1.0,
+            "crouch C1",
+        );
+    }
+}
+
+#[test]
+fn fk_ground_clearance_and_outward_knee_abduction_across_skills() {
+    let rig = RestRig::default();
+
+    // 1. Crouch move: full sweep across crouch depths & phases never penetrates floor,
+    //    and knees splay outward away from the midline.
+    for crouch in [0.0_f32, 0.5, 1.0] {
+        for i in 0..20 {
+            let ph = i as f32 / 20.0;
+            let sample = sample_crouch_move(crouch, ph);
+            let (wp, _) = forward_kinematics(&rig, &sample.pose);
+            for j in [
+                JointId::LeftFoot,
+                JointId::RightFoot,
+                JointId::LeftToe,
+                JointId::RightToe,
+            ] {
+                assert!(
+                    wp[j as usize].y >= -0.002,
+                    "crouch({crouch}, {ph}) {j:?} penetrated floor: y={}",
+                    wp[j as usize].y
+                );
+            }
+            if crouch > 0.4 {
+                assert!(
+                    wp[JointId::RightLowerLeg as usize].x > wp[JointId::RightUpperLeg as usize].x,
+                    "right knee should splay outward in crouch"
+                );
+                assert!(
+                    wp[JointId::LeftLowerLeg as usize].x < wp[JointId::LeftUpperLeg as usize].x,
+                    "left knee should splay outward in crouch"
+                );
+            }
+        }
+    }
+
+    // 2. Spring jump: load, takeoff, flight, and landing stay strictly above floor.
+    let jp = JumpParams::default();
+    let d = flight_duration_s(&jp);
+    for i in 0..=40 {
+        let t = -0.60 + (i as f32 / 40.0) * (d + 1.20);
+        let sample = sample_jump(&jp, t);
+        let (wp, _) = forward_kinematics(&rig, &sample.pose);
+        for j in [
+            JointId::LeftFoot,
+            JointId::RightFoot,
+            JointId::LeftToe,
+            JointId::RightToe,
+        ] {
+            assert!(
+                wp[j as usize].y >= -0.002,
+                "spring jump t={t:.3} {j:?} penetrated floor: y={}",
+                wp[j as usize].y
+            );
+        }
+    }
+
+    // 3. Stairs: planted foot (`contact > 0.99`) stays grounded at ankle rest height,
+    //    and neither foot/toe ever penetrates floor.
+    let sp = StairParams::default();
+    for i in 0..24 {
+        let ph = i as f32 / 24.0;
+        let sample = sample_stair_phase(&sp, ph);
+        let (wp, _) = forward_kinematics(&rig, &sample.pose);
+        for j in [
+            JointId::LeftFoot,
+            JointId::RightFoot,
+            JointId::LeftToe,
+            JointId::RightToe,
+        ] {
+            assert!(
+                wp[j as usize].y >= -0.002,
+                "stairs ph={ph:.3} {j:?} penetrated floor: y={}",
+                wp[j as usize].y
+            );
+        }
+        if sample.left_contact > 0.99 {
+            let ay = wp[JointId::LeftFoot as usize].y;
+            assert!(
+                (ay - DEFAULT_ANKLE_HEIGHT_M).abs() < 0.012,
+                "planted left ankle drifted on stairs: y={ay}"
+            );
+        }
+        if sample.right_contact > 0.99 {
+            let ay = wp[JointId::RightFoot as usize].y;
+            assert!(
+                (ay - DEFAULT_ANKLE_HEIGHT_M).abs() < 0.012,
+                "planted right ankle drifted on stairs: y={ay}"
+            );
+        }
+    }
+
+    // 4. Vault Double mid-tuck: legs splay outward (right knee X > left knee X).
+    let vp = VaultParams {
+        style: VaultStyle::Double,
+        ..VaultParams::default()
+    };
+    let (wp_v, _) = forward_kinematics(&rig, &sample_vault(&vp, 0.50).pose);
+    assert!(
+        wp_v[JointId::RightLowerLeg as usize].x > wp_v[JointId::RightUpperLeg as usize].x,
+        "vault right knee should splay outward"
+    );
+    assert!(
+        wp_v[JointId::LeftLowerLeg as usize].x < wp_v[JointId::LeftUpperLeg as usize].x,
+        "vault left knee should splay outward"
+    );
 }
 
 #[test]
