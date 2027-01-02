@@ -21,9 +21,10 @@
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::held::{Held, KeyPacker, SteadyKey};
 use crate::rig::{RestRig, align_vectors, safe_normalize_quat};
 pub use crate::types::TOPOLOGICAL_ORDER;
-use crate::types::{JointId, Pose};
+use crate::types::{Detail, JointId, Pose};
 
 /// Optional rest-pose world positions of the three palm-defining proximal finger
 /// joints for one hand (all optional under VRM 1.0).
@@ -90,6 +91,20 @@ impl TargetRig {
             left_fingers: HandFingerPositions::default(),
             right_fingers: HandFingerPositions::default(),
         }
+    }
+
+    /// Constructs a VRM 1.0 normalized target rig from right-handed glTF / VRM 1.0 / Bevy
+    /// rest-pose world joint positions (`+X` actor left, `+Y` up, `+Z` forward), reflecting
+    /// `X -> -X` into Ajian's internal coordinate frame (`+X` actor right, `+Y` up, `+Z` forward).
+    ///
+    /// Note: chained [`Self::with_fingers`] and [`Self::with_rest_rotations`] expect values
+    /// already in Ajian space (`+X` actor right, `+Y` up, `+Z` forward).
+    pub fn from_right_handed_positions(rest_positions_rh: [Vec3; JointId::COUNT]) -> Self {
+        let mut rest_positions = [Vec3::ZERO; JointId::COUNT];
+        for (dst, &src) in rest_positions.iter_mut().zip(rest_positions_rh.iter()) {
+            *dst = Vec3::new(-src.x, src.y, src.z);
+        }
+        Self::from_rest_positions(rest_positions)
     }
 
     /// Attaches optional left and right proximal finger rest positions.
@@ -221,6 +236,12 @@ pub struct RetargetOptions {
     /// Align hands via rest-pose palm basis mapping `D * palm_src * palm_tgt^T` with
     /// automatic forearm + rest-hand fallback when finger bones are absent (default: `true`).
     pub align_hand_palm_basis: bool,
+    /// Kinematic evaluation detail tier (default: [`Detail::Full`]).
+    ///
+    /// Under [`Detail::Body`], skips 3D finger-derived palm basis construction and carries
+    /// wrist rotation directly from the forearm-aligned rest delta.
+    #[serde(default)]
+    pub detail: Detail,
 }
 
 impl Default for RetargetOptions {
@@ -235,6 +256,7 @@ impl Default for RetargetOptions {
             scale_root_translation: true,
             align_limb_rest_pose: true,
             align_hand_palm_basis: true,
+            detail: Detail::Full,
         }
     }
 }
@@ -253,6 +275,7 @@ impl RetargetOptions {
             scale_root_translation: true,
             align_limb_rest_pose: true,
             align_hand_palm_basis: true,
+            detail: Detail::Full,
         }
     }
 }
@@ -471,18 +494,189 @@ fn leg_length_ratio(
     }
 }
 
-/// Retargets a single [`Pose`] from the canonical Ajian source rig onto `target`
-/// using [`RetargetOptions::default`].
-pub fn retarget_pose(source: &Pose, target: &TargetRig) -> Pose {
-    retarget_pose_with_options(source, target, &RetargetOptions::default())
+const LIMB_SEGMENTS: [(JointId, JointId); 8] = [
+    (JointId::LeftUpperArm, JointId::LeftLowerArm),
+    (JointId::LeftLowerArm, JointId::LeftHand),
+    (JointId::RightUpperArm, JointId::RightLowerArm),
+    (JointId::RightLowerArm, JointId::RightHand),
+    (JointId::LeftUpperLeg, JointId::LeftLowerLeg),
+    (JointId::LeftLowerLeg, JointId::LeftFoot),
+    (JointId::RightUpperLeg, JointId::RightLowerLeg),
+    (JointId::RightLowerLeg, JointId::RightFoot),
+];
+
+/// Exact lossless stack key width in 32-bit words for [`retarget_pose_held`]:
+/// 4 option words + 22 target positions (66) + 22 target rotations (88)
+/// + 6 optional target finger positions (24) + 22 source positions (66)
+/// + 6 optional source finger positions (24) = 272 words.
+pub const RETARGET_KEY_WORDS: usize =
+    4 + JointId::COUNT * 3 + JointId::COUNT * 4 + 6 * 4 + JointId::COUNT * 3 + 6 * 4;
+
+/// Convenience alias for a lossless [`Held`] cell storing [`RetargetMemo`].
+pub type RetargetHeld = Held<RetargetMemo, RETARGET_KEY_WORDS>;
+
+/// Frame-invariant retargeting geometry cached in [`Held<RetargetMemo, RETARGET_KEY_WORDS>`]
+/// across steady `(TargetRig, RetargetOptions)` windows.
+#[derive(Debug, Clone, Copy)]
+pub struct RetargetMemo {
+    tgt_rest_world: [Quat; JointId::COUNT],
+    align_limb_rest_pose: bool,
+    limb_align: [Quat; 8],
+    use_palm_basis: bool,
+    carry_forearm_to_hand: bool,
+    palm_src_x_tgt_t: [Mat3; 2],
+    scale_root_translation: bool,
+    leg_scale: f32,
+    src_mid_offset: Vec3,
+    tgt_mid_offset: Vec3,
+    y_adjust: f32,
 }
 
-/// Retargets a single [`Pose`] from a configurable source rig onto `target`.
-pub fn retarget_pose_with_options(
-    source: &Pose,
-    target: &TargetRig,
-    options: &RetargetOptions,
-) -> Pose {
+impl RetargetMemo {
+    /// Precomputes all target- and option-dependent retargeting transforms without allocating.
+    pub fn new(target: &TargetRig, options: &RetargetOptions) -> Self {
+        let src_rest = &options.source_rest_positions;
+        let tgt_rest = &target.rest_positions;
+        let tgt_rest_world = target.rest_world_rotations();
+
+        let mut limb_align = [Quat::IDENTITY; 8];
+        if options.align_limb_rest_pose {
+            for (slot, &(joint, child)) in limb_align.iter_mut().zip(LIMB_SEGMENTS.iter()) {
+                let u_src = src_rest[child as usize] - src_rest[joint as usize];
+                let u_tgt = tgt_rest[child as usize] - tgt_rest[joint as usize];
+                *slot = aim_safe(u_tgt, u_src);
+            }
+        }
+
+        let use_palm_basis = options.align_hand_palm_basis && options.detail.includes_digits();
+        let carry_forearm_to_hand =
+            options.align_limb_rest_pose && !options.detail.includes_digits();
+        let mut palm_src_x_tgt_t = [Mat3::IDENTITY; 2];
+        if use_palm_basis {
+            let hand_specs = [
+                (
+                    JointId::LeftLowerArm,
+                    JointId::LeftHand,
+                    &options.source_left_fingers,
+                    &target.left_fingers,
+                    -1.0_f32,
+                ),
+                (
+                    JointId::RightLowerArm,
+                    JointId::RightHand,
+                    &options.source_right_fingers,
+                    &target.right_fingers,
+                    1.0_f32,
+                ),
+            ];
+            for (slot, (lower_arm, hand, src_fingers, tgt_fingers, side_sign)) in
+                palm_src_x_tgt_t.iter_mut().zip(hand_specs)
+            {
+                let l_idx = lower_arm as usize;
+                let h_idx = hand as usize;
+                let palm_src = resolve_palm_frame(
+                    src_rest[l_idx],
+                    src_rest[h_idx],
+                    Quat::IDENTITY,
+                    src_fingers,
+                    side_sign,
+                );
+                let palm_tgt = resolve_palm_frame(
+                    tgt_rest[l_idx],
+                    tgt_rest[h_idx],
+                    tgt_rest_world[h_idx],
+                    tgt_fingers,
+                    side_sign,
+                );
+                *slot = palm_src * palm_tgt.transpose();
+            }
+        }
+
+        let (leg_scale, src_mid_offset, tgt_mid_offset, y_adjust) =
+            if options.scale_root_translation {
+                let scale = leg_length_ratio(src_rest, tgt_rest);
+                let src_mid = 0.5
+                    * (src_rest[JointId::LeftUpperLeg as usize]
+                        + src_rest[JointId::RightUpperLeg as usize])
+                    - src_rest[JointId::Hips as usize];
+                let tgt_mid = 0.5
+                    * (tgt_rest[JointId::LeftUpperLeg as usize]
+                        + tgt_rest[JointId::RightUpperLeg as usize])
+                    - tgt_rest[JointId::Hips as usize];
+                let raw_y_adjust = 0.5
+                    * ((tgt_rest[JointId::LeftFoot as usize].y
+                        - src_rest[JointId::LeftFoot as usize].y * scale)
+                        + (tgt_rest[JointId::RightFoot as usize].y
+                            - src_rest[JointId::RightFoot as usize].y * scale));
+                let y_adj = if raw_y_adjust.is_finite() {
+                    raw_y_adjust
+                } else {
+                    0.0
+                };
+                (scale, src_mid, tgt_mid, y_adj)
+            } else {
+                (1.0, Vec3::ZERO, Vec3::ZERO, 0.0)
+            };
+
+        Self {
+            tgt_rest_world,
+            align_limb_rest_pose: options.align_limb_rest_pose,
+            limb_align,
+            use_palm_basis,
+            carry_forearm_to_hand,
+            palm_src_x_tgt_t,
+            scale_root_translation: options.scale_root_translation,
+            leg_scale,
+            src_mid_offset,
+            tgt_mid_offset,
+            y_adjust,
+        }
+    }
+}
+
+struct RetargetKey<'a> {
+    target: &'a TargetRig,
+    options: &'a RetargetOptions,
+}
+
+impl SteadyKey<RETARGET_KEY_WORDS> for RetargetKey<'_> {
+    fn steady_key(&self) -> [u32; RETARGET_KEY_WORDS] {
+        let mut p = KeyPacker::<RETARGET_KEY_WORDS>::new();
+        p.push_bool(self.options.scale_root_translation)
+            .push_bool(self.options.align_limb_rest_pose)
+            .push_bool(self.options.align_hand_palm_basis)
+            .push_u32(match self.options.detail {
+                Detail::Full => 0,
+                Detail::Body => 1,
+            });
+        for &pos in &self.target.rest_positions {
+            p.push_vec3(pos);
+        }
+        for &rot in &self.target.rest_rotations {
+            p.push_quat(rot);
+        }
+        for f in [&self.target.left_fingers, &self.target.right_fingers] {
+            p.push_opt_vec3(f.index_proximal)
+                .push_opt_vec3(f.middle_proximal)
+                .push_opt_vec3(f.little_proximal);
+        }
+        for &pos in &self.options.source_rest_positions {
+            p.push_vec3(pos);
+        }
+        for f in [
+            &self.options.source_left_fingers,
+            &self.options.source_right_fingers,
+        ] {
+            p.push_opt_vec3(f.index_proximal)
+                .push_opt_vec3(f.middle_proximal)
+                .push_opt_vec3(f.little_proximal);
+        }
+        debug_assert_eq!(p.len(), RETARGET_KEY_WORDS);
+        p.finish()
+    }
+}
+
+fn retarget_pose_from_memo(source: &Pose, memo: &RetargetMemo) -> Pose {
     // 1. Accumulate source world delta rotations `D_src[j]` in parent-before-child order.
     let mut d_src = [Quat::IDENTITY; JointId::COUNT];
     for joint in TOPOLOGICAL_ORDER {
@@ -494,81 +688,35 @@ pub fn retarget_pose_with_options(
         };
     }
 
-    let src_rest = &options.source_rest_positions;
-    let tgt_rest = &target.rest_positions;
-    let tgt_rest_world = target.rest_world_rotations();
-
     // 2. Start target world deltas `D_tgt[j]` from source world deltas.
     let mut d_tgt = d_src;
 
     // 3. Apply rest-pose delta alignment to articulated limb segments:
     //    D_tgt[j] = D_src[j] * aim_safe(u_target, u_source)
-    if options.align_limb_rest_pose {
-        const LIMB_SEGMENTS: [(JointId, JointId); 8] = [
-            (JointId::LeftUpperArm, JointId::LeftLowerArm),
-            (JointId::LeftLowerArm, JointId::LeftHand),
-            (JointId::RightUpperArm, JointId::RightLowerArm),
-            (JointId::RightLowerArm, JointId::RightHand),
-            (JointId::LeftUpperLeg, JointId::LeftLowerLeg),
-            (JointId::LeftLowerLeg, JointId::LeftFoot),
-            (JointId::RightUpperLeg, JointId::RightLowerLeg),
-            (JointId::RightLowerLeg, JointId::RightFoot),
-        ];
-
-        for (joint, child) in LIMB_SEGMENTS {
+    if memo.align_limb_rest_pose {
+        for (&(joint, _), &align) in LIMB_SEGMENTS.iter().zip(memo.limb_align.iter()) {
             let j = joint as usize;
-            let c = child as usize;
-            let u_src = src_rest[c] - src_rest[j];
-            let u_tgt = tgt_rest[c] - tgt_rest[j];
-            let align = aim_safe(u_tgt, u_src);
             d_tgt[j] = (d_src[j] * align).normalize();
         }
     }
 
-    // 4. Apply 3D palm basis mapping `D_tgt[hand] = (D_src[hand] * palm_src) * palm_tgt^T`
-    //    with graceful forearm + rest-hand fallback when VRM 1.0 finger bones are absent.
-    if options.align_hand_palm_basis {
-        let hand_specs = [
-            (
-                JointId::LeftLowerArm,
-                JointId::LeftHand,
-                &options.source_left_fingers,
-                &target.left_fingers,
-                -1.0_f32,
-            ),
-            (
-                JointId::RightLowerArm,
-                JointId::RightHand,
-                &options.source_right_fingers,
-                &target.right_fingers,
-                1.0_f32,
-            ),
-        ];
-
-        for (lower_arm, hand, src_fingers, tgt_fingers, side_sign) in hand_specs {
-            let l_idx = lower_arm as usize;
+    // 4. Apply 3D palm basis mapping under `Detail::Full`, or carry wrist rotation directly
+    //    from the forearm-aligned rest delta under `Detail::Body`.
+    if memo.use_palm_basis {
+        for (hand, &palm_map) in [JointId::LeftHand, JointId::RightHand]
+            .into_iter()
+            .zip(memo.palm_src_x_tgt_t.iter())
+        {
             let h_idx = hand as usize;
-
-            let palm_src = resolve_palm_frame(
-                src_rest[l_idx],
-                src_rest[h_idx],
-                Quat::IDENTITY,
-                src_fingers,
-                side_sign,
-            );
-            let palm_tgt = resolve_palm_frame(
-                tgt_rest[l_idx],
-                tgt_rest[h_idx],
-                tgt_rest_world[h_idx],
-                tgt_fingers,
-                side_sign,
-            );
-
-            // World delta mapping: D_posed_palm * palm_tgt^T = (D_src[hand] * palm_src) * palm_tgt^T.
-            let d_posed_palm = Mat3::from_quat(d_src[h_idx]) * palm_src;
-            let d_hand_mat = d_posed_palm * palm_tgt.transpose();
+            let d_hand_mat = Mat3::from_quat(d_src[h_idx]) * palm_map;
             d_tgt[h_idx] = safe_normalize_quat(Quat::from_mat3(&d_hand_mat));
         }
+    } else if memo.carry_forearm_to_hand {
+        // Indices 1 and 3 in `LIMB_SEGMENTS` are LeftLowerArm->LeftHand and RightLowerArm->RightHand.
+        let lh = JointId::LeftHand as usize;
+        let rh = JointId::RightHand as usize;
+        d_tgt[lh] = (d_src[lh] * memo.limb_align[1]).normalize();
+        d_tgt[rh] = (d_src[rh] * memo.limb_align[3]).normalize();
     }
 
     // 5. Convert target world deltas `D_tgt[j]` into target local bone rotations:
@@ -579,7 +727,7 @@ pub fn retarget_pose_with_options(
 
     for joint in TOPOLOGICAL_ORDER {
         let idx = joint as usize;
-        w_tgt[idx] = (d_tgt[idx] * tgt_rest_world[idx]).normalize();
+        w_tgt[idx] = (d_tgt[idx] * memo.tgt_rest_world[idx]).normalize();
         out_rotations[idx] = match joint.parent() {
             Some(parent) => (w_tgt[parent as usize].conjugate() * w_tgt[idx]).normalize(),
             None => w_tgt[idx],
@@ -592,30 +740,11 @@ pub fn retarget_pose_with_options(
     } else {
         Vec3::ZERO
     };
-    let root_pos = if options.scale_root_translation {
-        let scale = leg_length_ratio(src_rest, tgt_rest);
+    let root_pos = if memo.scale_root_translation {
         let d_hips = d_src[JointId::Hips as usize];
-        let src_mid_offset = 0.5
-            * (src_rest[JointId::LeftUpperLeg as usize]
-                + src_rest[JointId::RightUpperLeg as usize])
-            - src_rest[JointId::Hips as usize];
-        let tgt_mid_offset = 0.5
-            * (tgt_rest[JointId::LeftUpperLeg as usize]
-                + tgt_rest[JointId::RightUpperLeg as usize])
-            - tgt_rest[JointId::Hips as usize];
-
-        let src_hip_mid = src_root + d_hips * src_mid_offset;
-        let mut root = src_hip_mid * scale - d_hips * tgt_mid_offset;
-
-        // Preserve target ground contact when ankle height differs from scaled source ankle height.
-        let y_adjust = 0.5
-            * ((tgt_rest[JointId::LeftFoot as usize].y
-                - src_rest[JointId::LeftFoot as usize].y * scale)
-                + (tgt_rest[JointId::RightFoot as usize].y
-                    - src_rest[JointId::RightFoot as usize].y * scale));
-        if y_adjust.is_finite() {
-            root.y += y_adjust;
-        }
+        let src_hip_mid = src_root + d_hips * memo.src_mid_offset;
+        let mut root = src_hip_mid * memo.leg_scale - d_hips * memo.tgt_mid_offset;
+        root.y += memo.y_adjust;
         root
     } else {
         src_root
@@ -625,6 +754,38 @@ pub fn retarget_pose_with_options(
         root_pos,
         rotations: out_rotations,
     }
+}
+
+/// Retargets a single [`Pose`] from the canonical Ajian source rig onto `target`
+/// using [`RetargetOptions::default`].
+pub fn retarget_pose(source: &Pose, target: &TargetRig) -> Pose {
+    retarget_pose_with_options(source, target, &RetargetOptions::default())
+}
+
+/// Retargets a single [`Pose`] from a configurable source rig onto `target`.
+pub fn retarget_pose_with_options(
+    source: &Pose,
+    target: &TargetRig,
+    options: &RetargetOptions,
+) -> Pose {
+    let memo = RetargetMemo::new(target, options);
+    retarget_pose_from_memo(source, &memo)
+}
+
+/// Retargets a single [`Pose`] onto `target` with zero-allocation lossless
+/// [`Held<RetargetMemo, RETARGET_KEY_WORDS>`] memoization across steady
+/// `(TargetRig, RetargetOptions)` windows.
+///
+/// Output is bit-for-bit identical to [`retarget_pose_with_options`].
+pub fn retarget_pose_held(
+    source: &Pose,
+    target: &TargetRig,
+    options: &RetargetOptions,
+    held: &mut Held<RetargetMemo, RETARGET_KEY_WORDS>,
+) -> Pose {
+    let key = RetargetKey { target, options };
+    let memo = held.get_or_compute(&key, |k| RetargetMemo::new(k.target, k.options));
+    retarget_pose_from_memo(source, memo)
 }
 
 /// Retargets a clip of [`Pose`] frames onto `target` with temporal quaternion

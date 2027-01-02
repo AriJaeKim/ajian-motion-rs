@@ -404,6 +404,244 @@ pub(crate) fn set_arm_chain(
     pose.set_rot(hand, q_hand_local);
 }
 
+/// Palm grip center distance from the wrist joint (`LeftHand` / `RightHand`) in metres.
+pub const PALM_GRIP_OFFSET_M: f32 = 0.072;
+
+/// Local offset from wrist joint (`LeftHand` / `RightHand`) to palm grip center in metres
+/// for `side` (`< 0.0` Left, `>= 0.0` Right).
+#[inline]
+pub fn palm_grip_offset_local(side: f32) -> Vec3 {
+    let s = if side.is_finite() && side < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
+    Vec3::new(s * 0.038, -0.058, 0.020)
+}
+
+/// Evaluates only the 4-joint midline spine chain (`Hips -> Spine -> Chest -> UpperChest`)
+/// to obtain `(upper_chest_world_pos, upper_chest_world_rot)` without full 22-joint FK.
+#[inline]
+pub fn upper_chest_world_frame(pose: &Pose) -> (Vec3, Quat) {
+    let rig = RestRig::default();
+    let mut pos = if pose.root_pos.is_finite() {
+        pose.root_pos
+    } else {
+        rig.offset(JointId::Hips)
+    };
+    let mut rot = sanitize_quat(pose.rot(JointId::Hips));
+    for joint in [JointId::Spine, JointId::Chest, JointId::UpperChest] {
+        pos += rot * rig.offset(joint);
+        rot = sanitize_quat(rot * sanitize_quat(pose.rot(joint)));
+    }
+    (pos, rot)
+}
+
+/// Configuration for analytical 2-bone arm IK with scapulohumeral clavicle coupling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ArmIkTarget {
+    /// Actor side (`-1.0` Left, `+1.0` Right).
+    pub side: f32,
+    /// Desired wrist (`LeftHand` / `RightHand`) world position in metres.
+    pub wrist_world: Vec3,
+    /// Desired world palm orientation (`Quat::IDENTITY` = neutral hang).
+    pub hand_world_rot: Quat,
+    /// Outward/downward/rearward elbow pole bias in chest-local space.
+    pub elbow_pole_local: Vec3,
+    /// `[0, 1]` blend weight from `pose`'s existing arm rotations into the IK solution.
+    pub weight: f32,
+}
+
+#[inline]
+fn slerp_shortest(a: Quat, b: Quat, t: f32) -> Quat {
+    let a = sanitize_quat(a);
+    let b = qtime_sign_continuity(a, b);
+    sanitize_quat(a.slerp(b, t))
+}
+
+/// Solves `Shoulder -> UpperArm -> LowerArm -> Hand` analytically against `target.wrist_world`:
+/// 1. Applies smooth scapulohumeral clavicle protraction/elevation (`<= 0.22 rad` yaw,
+///    `[-0.12, 0.26] rad` roll) via `tanh`-bounded direction vector from shoulder base to
+///    `target.wrist_world`.
+/// 2. Soft-clamps shoulder-to-wrist span with `smooth_min(..., upper + lower - 0.002, 0.006)`
+///    and `smooth_max(..., |upper - lower| + 0.035, 0.012)` so crossing the reach sphere is
+///    strictly $C^\infty$ smooth.
+/// 3. Solves elbow world position via [`solve_two_bone_positions`], aligns `UpperArm` and
+///    `LowerArm`, and SLERPs local rotations by `target.weight`.
+///
+/// Zero heap allocations; guaranteed unit quaternions and finite output even on `NaN`,
+/// `±INFINITY`, or extreme finite targets. Returns the actual solved wrist world position
+/// in metres.
+#[inline]
+pub fn solve_arm_ik(
+    pose: &mut Pose,
+    q_upper_chest_w: Quat,
+    upper_chest_pos: Vec3,
+    target: ArmIkTarget,
+) -> Vec3 {
+    let rig = RestRig::default();
+    let side = if target.side.is_finite() && target.side < 0.0 {
+        -1.0_f32
+    } else {
+        1.0_f32
+    };
+    let (shoulder, upper, lower, hand) = if side < 0.0 {
+        (
+            JointId::LeftShoulder,
+            JointId::LeftUpperArm,
+            JointId::LeftLowerArm,
+            JointId::LeftHand,
+        )
+    } else {
+        (
+            JointId::RightShoulder,
+            JointId::RightUpperArm,
+            JointId::RightLowerArm,
+            JointId::RightHand,
+        )
+    };
+
+    let q_chest_w = sanitize_quat(q_upper_chest_w);
+    let chest_pos = if upper_chest_pos.is_finite() {
+        // Guard against overflow when subtracting extreme chest positions.
+        let max_c = upper_chest_pos
+            .x
+            .abs()
+            .max(upper_chest_pos.y.abs())
+            .max(upper_chest_pos.z.abs());
+        if max_c > 1e6 {
+            Vec3::new(0.0, 1.280, 0.017)
+        } else {
+            upper_chest_pos
+        }
+    } else {
+        Vec3::new(0.0, 1.280, 0.017)
+    };
+    let weight = sanitize_f32(target.weight, 1.0, 0.0, 1.0);
+
+    let sh_off = rig.offset(shoulder);
+    let ua_off = rig.offset(upper);
+    let la_off = rig.offset(lower);
+    let hand_off = rig.offset(hand);
+    let upper_len = la_off.length();
+    let lower_len = hand_off.length();
+
+    let sh_base_pos = chest_pos + q_chest_w * sh_off;
+    let neutral_wrist = sh_base_pos + q_chest_w * (ua_off + la_off + hand_off);
+
+    // Overflow-safe target vector and distance sanitization for arbitrary finite/non-finite inputs.
+    let (wrist_target, to_wrist_dir, raw_dist) = if target.wrist_world.is_finite() {
+        let d = target.wrist_world - sh_base_pos;
+        if d.is_finite() {
+            let max_c = d.x.abs().max(d.y.abs()).max(d.z.abs());
+            if max_c > 1e6 {
+                let s = d / max_c;
+                let dir = sanitize_unit_vec3(s, Vec3::Z);
+                (sh_base_pos + dir * 1e6, dir, 1e6)
+            } else {
+                let len = (d.length_squared() + 1e-8).sqrt();
+                (target.wrist_world, d / len, len)
+            }
+        } else {
+            let dir = sanitize_unit_vec3(target.wrist_world, Vec3::Z);
+            (sh_base_pos + dir * 1e6, dir, 1e6)
+        }
+    } else {
+        let d = neutral_wrist - sh_base_pos;
+        let len = (d.length_squared() + 1e-8).sqrt();
+        (neutral_wrist, d / len, len)
+    };
+
+    // 1. Scapulohumeral clavicle coupling (tanh-bounded, C∞ smooth):
+    //    yaw in [-0.22, 0.22] rad, elevation roll in [-0.12, 0.26] rad.
+    let reach_drive = (raw_dist / (upper_len + lower_len)).tanh();
+    let dir_local = q_chest_w.conjugate() * to_wrist_dir;
+    let protract_signal = dir_local.z + 0.35 * (-side * dir_local.x);
+    let clav_yaw = -side * (0.22 * (protract_signal * 1.15 * reach_drive).tanh());
+    let clav_elev = 0.26 * (1.3 * smooth_max(dir_local.y, 0.0, 0.08) * reach_drive).tanh()
+        - 0.12 * (1.3 * smooth_max(-dir_local.y - 0.45, 0.0, 0.08) * reach_drive).tanh();
+    let clav_roll = side * clav_elev;
+
+    let q_shoulder_local = orient_yzx(0.0, clav_yaw, clav_roll);
+    let q_shoulder_w = sanitize_quat(q_chest_w * q_shoulder_local);
+    let sh_world = sh_base_pos + q_shoulder_w * ua_off;
+
+    // 2. C∞ reach soft-clamping inside [|upper - lower| + 0.035, upper + lower - 0.002].
+    let delta = wrist_target - sh_world;
+    let max_d = delta.x.abs().max(delta.y.abs()).max(delta.z.abs());
+    let fallback_dir = sanitize_unit_vec3(to_wrist_dir, q_chest_w * (la_off + hand_off));
+    let (delta_dir, dist) = if max_d > 1e6 {
+        (sanitize_unit_vec3(delta / max_d, fallback_dir), 1e6)
+    } else {
+        let raw_d = delta.length();
+        if raw_d > 1e-4 {
+            (delta / raw_d, raw_d)
+        } else {
+            (fallback_dir, raw_d)
+        }
+    };
+    let max_reach = upper_len + lower_len - 0.002;
+    let min_reach = (upper_len - lower_len).abs() + 0.035;
+    let soft_dist = smooth_max(smooth_min(dist, max_reach, 0.006), min_reach, 0.012);
+    let clamped_wrist = sh_world + delta_dir * soft_dist;
+
+    // 3. Analytical 2-bone elbow solve and frame alignment.
+    let pole_local = sanitize_unit_vec3(
+        target.elbow_pole_local,
+        Vec3::new(side * 0.65, -0.55, -0.52),
+    );
+    let pole_world = q_chest_w * pole_local;
+    let (elbow_world, wrist_solved) =
+        solve_two_bone_positions(sh_world, clamped_wrist, pole_world, upper_len, lower_len);
+
+    let upper_dir = elbow_world - sh_world;
+    let lower_dir = wrist_solved - elbow_world;
+    let q_upper_w = sanitize_quat(align_quat(q_shoulder_w * la_off, upper_dir) * q_shoulder_w);
+    let q_lower_w = sanitize_quat(align_quat(q_upper_w * hand_off, lower_dir) * q_upper_w);
+
+    let ik_shoulder_local = q_shoulder_local;
+    let ik_upper_local = sanitize_quat(q_shoulder_w.conjugate() * q_upper_w);
+    let ik_lower_local = sanitize_quat(q_upper_w.conjugate() * q_lower_w);
+    let q_hand_w = sanitize_quat(target.hand_world_rot);
+    let ik_hand_local = sanitize_quat(q_lower_w.conjugate() * q_hand_w);
+
+    if weight >= 1.0 - 1e-6 {
+        pose.set_rot(shoulder, ik_shoulder_local);
+        pose.set_rot(upper, ik_upper_local);
+        pose.set_rot(lower, ik_lower_local);
+        pose.set_rot(hand, ik_hand_local);
+    } else if weight > 1e-6 {
+        pose.set_rot(
+            shoulder,
+            slerp_shortest(pose.rot(shoulder), ik_shoulder_local, weight),
+        );
+        pose.set_rot(
+            upper,
+            slerp_shortest(pose.rot(upper), ik_upper_local, weight),
+        );
+        pose.set_rot(
+            lower,
+            slerp_shortest(pose.rot(lower), ik_lower_local, weight),
+        );
+        pose.set_rot(hand, slerp_shortest(pose.rot(hand), ik_hand_local, weight));
+    } else {
+        // Leave valid unit rotations bit-for-bit untouched when weight == 0;
+        // only repair non-finite or non-unit rotations.
+        for j in [shoulder, upper, lower, hand] {
+            let q = pose.rot(j);
+            if !q.is_finite() || (q.length_squared() - 1.0).abs() > 1e-5 {
+                pose.set_rot(j, sanitize_quat(q));
+            }
+        }
+    }
+
+    // Recompute actual wrist world position from the final written local rotations.
+    let final_sh_w = sanitize_quat(q_chest_w * pose.rot(shoulder));
+    let final_ua_w = sanitize_quat(final_sh_w * pose.rot(upper));
+    let final_la_w = sanitize_quat(final_ua_w * pose.rot(lower));
+    sh_base_pos + final_sh_w * ua_off + final_ua_w * la_off + final_la_w * hand_off
+}
+
 /// Mirrors a [`Pose`] across the sagittal `YZ` plane (`X -> -X`), swapping left/right limbs.
 pub(crate) fn mirror_pose_x(pose: &Pose) -> Pose {
     #[inline]

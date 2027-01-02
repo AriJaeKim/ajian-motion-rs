@@ -10,6 +10,7 @@ use core::f32::consts::PI;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use crate::held::{DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey};
 use crate::rig::orient_yzx;
 use crate::skills::kin::{
     ease, eval_hermite, mix, sanitize_f32, set_arm_chain, set_midline_chain, smooth_max,
@@ -151,126 +152,211 @@ pub fn flight_z(t_s: f32, d_s: f32, distance_m: f32) -> f32 {
     distance_m * (0.411 * smoother(z, 0.0, 1.0) + 0.589 * z)
 }
 
-/// Evaluates an analytical, zero-allocation jump pose at time `t_s` seconds relative to takeoff.
-///
-/// - `t_s < 0.0`: countermovement crouch and arm draw-back with IK-grounded feet.
-/// - `0.0 <= t_s <= flight_duration_s`: ballistic flight arc.
-/// - `t_s > flight_duration_s`: landing compression and recovery to standing.
-pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
-    let d = flight_duration_s(params);
-    let (t_min, t_max) = timebase_bounds_s(params);
-    let t = sanitize_f32(t_s, 0.0, t_min, t_max);
-    let arm_scale = sanitize_f32(params.arm, 1.0, 0.71, 1.26);
-    let energy = sanitize_f32(params.energy, 1.0, 0.64, 1.32);
+impl SteadyKey<DEFAULT_KEY_WORDS> for JumpParams {
+    fn steady_key(&self) -> [u32; DEFAULT_KEY_WORDS] {
+        let mut p = KeyPacker::<DEFAULT_KEY_WORDS>::new();
+        p.push_u32(match self.kind {
+            JumpKind::Spring => 0,
+            JumpKind::Stride => 1,
+            JumpKind::Drop => 2,
+        })
+        .push_f32(self.height_m)
+        .push_f32(self.drop_m)
+        .push_f32(self.speed_mps)
+        .push_f32(self.advance_m)
+        .push_f32(self.before_s)
+        .push_f32(self.after_s)
+        .push_f32(self.arm)
+        .push_f32(self.energy)
+        .push_u32(self.hz);
+        p.finish()
+    }
+}
 
-    let (height, drop, distance) = match params.kind {
-        JumpKind::Spring => {
-            let h = sanitize_f32(params.height_m, 0.192, 0.072, 0.349);
-            let adv = sanitize_f32(params.advance_m, 0.0, -0.345, 0.345);
-            (h, 0.0, adv)
-        }
-        JumpKind::Stride => {
-            let h = sanitize_f32(params.height_m, 0.192, 0.077, 0.419);
-            let dr = sanitize_f32(params.drop_m, 0.0, 0.0, 1.24);
-            let spd = sanitize_f32(params.speed_mps, 3.71, 2.05, 5.65);
-            (h, dr, spd * d * 0.78)
-        }
-        JumpKind::Drop => {
-            let dr = sanitize_f32(params.drop_m, 0.45, 0.18, 1.546);
-            let spd = sanitize_f32(params.speed_mps, 3.71, 2.05, 5.65);
-            (0.04, dr, spd * d * 0.62)
-        }
-    };
+/// Time-invariant jump schedule & Hermite knot tables cached in [`Held<JumpMemo>`].
+#[derive(Debug, Clone, Copy)]
+pub struct JumpMemo {
+    kind: JumpKind,
+    d: f32,
+    t_min: f32,
+    t_max: f32,
+    arm_scale: f32,
+    drop: f32,
+    distance: f32,
+    gain: f32,
+    prep: f32,
+    touch: f32,
+    w_in_start: f32,
+    w_out_end: f32,
+    y_rest_end: f32,
+    y_knots: [(f32, f32, f32); 9],
+    z_knots: [(f32, f32, f32); 8],
+    lean_knots: [(f32, f32, f32); 9],
+    look_knots: [(f32, f32, f32); 7],
+    up_knots: [(f32, f32, f32); 11],
+}
 
-    let v = distance / d.max(1e-4);
-    let gain = ((height - 0.075) / 0.265).clamp(0.0, 1.0);
-    let urge = (energy * (0.77 + 0.462 * gain)).clamp(0.596, 1.455);
-    let crouch = 0.159 + 0.108 * gain + 0.026 * v.abs().min(4.0);
-    let catch = 0.134 + 0.077 * gain + 0.012 * v.abs().min(4.0) + 0.06 * drop.min(1.0);
-    let prep = -0.174 - 0.027 * gain;
-    let touch = d + 0.132 + 0.038 * gain;
+impl JumpMemo {
+    /// Precomputes time-invariant ballistic schedule and Hermite knot tables from `params`.
+    pub fn new(params: &JumpParams) -> Self {
+        let d = flight_duration_s(params);
+        let (t_min, t_max) = timebase_bounds_s(params);
+        let arm_scale = sanitize_f32(params.arm, 1.0, 0.71, 1.26);
+        let energy = sanitize_f32(params.energy, 1.0, 0.64, 1.32);
+
+        let (height, drop, distance) = match params.kind {
+            JumpKind::Spring => {
+                let h = sanitize_f32(params.height_m, 0.192, 0.072, 0.349);
+                let adv = sanitize_f32(params.advance_m, 0.0, -0.345, 0.345);
+                (h, 0.0, adv)
+            }
+            JumpKind::Stride => {
+                let h = sanitize_f32(params.height_m, 0.192, 0.077, 0.419);
+                let dr = sanitize_f32(params.drop_m, 0.0, 0.0, 1.24);
+                let spd = sanitize_f32(params.speed_mps, 3.71, 2.05, 5.65);
+                (h, dr, spd * d * 0.78)
+            }
+            JumpKind::Drop => {
+                let dr = sanitize_f32(params.drop_m, 0.45, 0.18, 1.546);
+                let spd = sanitize_f32(params.speed_mps, 3.71, 2.05, 5.65);
+                (0.04, dr, spd * d * 0.62)
+            }
+        };
+
+        let v = distance / d.max(1e-4);
+        let gain = ((height - 0.075) / 0.265).clamp(0.0, 1.0);
+        let urge = (energy * (0.77 + 0.462 * gain)).clamp(0.596, 1.455);
+        let crouch = 0.159 + 0.108 * gain + 0.026 * v.abs().min(4.0);
+        let catch = 0.134 + 0.077 * gain + 0.012 * v.abs().min(4.0) + 0.06 * drop.min(1.0);
+        let prep = -0.174 - 0.027 * gain;
+        let touch = d + 0.132 + 0.038 * gain;
+
+        let w_in_start = (-0.693_f32).max(t_min);
+        let w_out_end = (touch + 0.65).min(t_max);
+
+        let y0 = 0.932 + 0.012 * gain;
+        let y1 = 0.914 + 0.006 * gain - drop;
+        let vy = 0.5 * GRAVITY_MPS2 * d + (y1 - y0) / d.max(1e-4);
+        let v_end = vy - GRAVITY_MPS2 * d;
+        let y_rest_end = DEFAULT_HIPS_Y_M - drop;
+
+        let y_knots = [
+            (-0.66, DEFAULT_HIPS_Y_M, 0.0),
+            (-0.496, 0.912, 0.0),
+            (prep, 0.896 - crouch, 0.0),
+            (0.0, y0, vy),
+            (d, y1, v_end),
+            (touch, (0.896 - drop - catch).max(0.42 - drop), 0.0),
+            (touch + 0.337, y_rest_end + 0.002, 0.0),
+            (touch + 0.54, y_rest_end - 0.009, 0.0),
+            (touch + 0.77, y_rest_end, 0.0),
+        ];
+
+        let z_knots = [
+            (-0.637, 0.0, 0.0),
+            (-0.411, -0.01, -0.143),
+            (
+                prep - 0.016,
+                -0.118 * urge + 0.028 * v.clamp(-2.0, 2.0),
+                0.0,
+            ),
+            (0.0, 0.020, v),
+            (d, distance + 0.020, v),
+            (
+                touch,
+                distance + 0.047 * v.clamp(-2.0, 2.0) - 0.082 * urge,
+                0.0,
+            ),
+            (touch + 0.36, distance + 0.013, 0.0),
+            (touch + 0.678, distance, 0.0),
+        ];
+
+        let lean_knots = [
+            (-0.65, 0.02, 0.0),
+            (prep - 0.039, 0.526 * urge, 0.0),
+            (0.0, 0.067, 0.0),
+            (0.36 * d, -0.047, 0.0),
+            (0.841 * d, 0.037, 0.0),
+            (touch + 0.014, 0.408 * urge, 0.0),
+            (touch + 0.332, 0.041, 0.0),
+            (touch + 0.519, -0.008, 0.0),
+            (touch + 0.806, 0.022, 0.0),
+        ];
+
+        let look_knots = [
+            (-0.65, 0.04, 0.0),
+            (prep - 0.097, 0.143, 0.0),
+            (-0.045, -0.098, 0.0),
+            (0.32 * d, -0.171, 0.0),
+            (0.85 * d, 0.09, 0.0),
+            (touch, 0.208, 0.0),
+            (touch + 0.41, 0.021, 0.0),
+        ];
+
+        let up_knots = [
+            (-0.68, -0.08, 0.0),
+            (-0.477, 0.095, 0.0),
+            (prep - 0.033, -0.838 * urge, 0.0),
+            (-0.104, -0.338, 0.0),
+            (0.0, 0.616 + 0.41 * gain, 0.0),
+            (d * 0.35, 1.338 + 0.499 * gain, 0.0),
+            (d * 0.79, 1.051 + 0.262 * gain, 0.0),
+            (touch + 0.054, -0.602 * urge, 0.0),
+            (touch + 0.281, 0.086, 0.0),
+            (touch + 0.477, -0.15, 0.0),
+            (touch + 0.681, -0.071, 0.0),
+        ];
+
+        Self {
+            kind: params.kind,
+            d,
+            t_min,
+            t_max,
+            arm_scale,
+            drop,
+            distance,
+            gain,
+            prep,
+            touch,
+            w_in_start,
+            w_out_end,
+            y_rest_end,
+            y_knots,
+            z_knots,
+            lean_knots,
+            look_knots,
+            up_knots,
+        }
+    }
+}
+
+fn sample_jump_from_memo(memo: &JumpMemo, t_s: f32) -> JumpSample {
+    let d = memo.d;
+    let t = sanitize_f32(t_s, 0.0, memo.t_min, memo.t_max);
+    let prep = memo.prep;
+    let touch = memo.touch;
 
     // Activity weight envelope bounded within `[t_min, t_max]` matching `jump12.py::spring`.
-    let w_in_start = (-0.693_f32).max(t_min);
-    let w_out_end = (touch + 0.65).min(t_max);
-    let weight = smoother(t, w_in_start, -0.241) * (1.0 - smoother(t, touch + 0.174, w_out_end));
+    let weight =
+        smoother(t, memo.w_in_start, -0.241) * (1.0 - smoother(t, touch + 0.174, memo.w_out_end));
     let f = t / d.max(1e-4);
     let z_norm = f.clamp(0.0, 1.0);
-    let fz = flight_z(t, d, distance);
+    let fz = flight_z(t, d, memo.distance);
     let airborne = smoother(t, -0.02, 0.04) * (1.0 - smoother(t, d - 0.04, d + 0.02));
 
-    // C1 Hermite vertical pelvis trajectory matching `jump12.py::spring`.
-    let y0 = 0.932 + 0.012 * gain;
-    let y1 = 0.914 + 0.006 * gain - drop;
-    let vy = 0.5 * GRAVITY_MPS2 * d + (y1 - y0) / d.max(1e-4);
-    let v_end = vy - GRAVITY_MPS2 * d;
-    let y_rest_end = DEFAULT_HIPS_Y_M - drop;
-
-    let y_knots = [
-        (-0.66, DEFAULT_HIPS_Y_M, 0.0),
-        (-0.496, 0.912, 0.0),
-        (prep, 0.896 - crouch, 0.0),
-        (0.0, y0, vy),
-        (d, y1, v_end),
-        (touch, (0.896 - drop - catch).max(0.42 - drop), 0.0),
-        (touch + 0.337, y_rest_end + 0.002, 0.0),
-        (touch + 0.54, y_rest_end - 0.009, 0.0),
-        (touch + 0.77, y_rest_end, 0.0),
-    ];
-    let y_raw = eval_hermite(t, &y_knots)
+    let y_raw = eval_hermite(t, &memo.y_knots)
         - 0.014 * (-((t + 0.46) / 0.204).powi(2)).exp()
         - 0.015 * (-((t - touch - 0.356) / 0.142).powi(2)).exp();
-    let rest_y_blend = mix(DEFAULT_HIPS_Y_M, y_rest_end, smoother(f, 0.0, 1.0));
+    let rest_y_blend = mix(DEFAULT_HIPS_Y_M, memo.y_rest_end, smoother(f, 0.0, 1.0));
     let hip_y = mix(rest_y_blend, y_raw, weight);
 
-    // C1 forward Z trajectory: inside `[-0.241, touch + 0.174]`, `weight == 1.0` so root Z
-    // follows `z_hermite` with matched velocities at takeoff (`t = 0`) and landing (`t = d`).
-    let z_knots = [
-        (-0.637, 0.0, 0.0),
-        (-0.411, -0.01, -0.143),
-        (
-            prep - 0.016,
-            -0.118 * urge + 0.028 * v.clamp(-2.0, 2.0),
-            0.0,
-        ),
-        (0.0, 0.020, v),
-        (d, distance + 0.020, v),
-        (
-            touch,
-            distance + 0.047 * v.clamp(-2.0, 2.0) - 0.082 * urge,
-            0.0,
-        ),
-        (touch + 0.36, distance + 0.013, 0.0),
-        (touch + 0.678, distance, 0.0),
-    ];
-    let z_hermite = eval_hermite(t, &z_knots);
-    let smooth_z = distance * smoother(f, 0.0, 1.0);
+    let z_hermite = eval_hermite(t, &memo.z_knots);
+    let smooth_z = memo.distance * smoother(f, 0.0, 1.0);
     let root_z = mix(smooth_z, z_hermite, weight);
 
-    // Trunk lean and gaze curves matching `jump12.py::spring` knots.
-    let lean_knots = [
-        (-0.65, 0.02, 0.0),
-        (prep - 0.039, 0.526 * urge, 0.0),
-        (0.0, 0.067, 0.0),
-        (0.36 * d, -0.047, 0.0),
-        (0.841 * d, 0.037, 0.0),
-        (touch + 0.014, 0.408 * urge, 0.0),
-        (touch + 0.332, 0.041, 0.0),
-        (touch + 0.519, -0.008, 0.0),
-        (touch + 0.806, 0.022, 0.0),
-    ];
-    let trunk_pitch = eval_hermite(t, &lean_knots) * weight;
+    let trunk_pitch = eval_hermite(t, &memo.lean_knots) * weight;
     let hip_pitch = (trunk_pitch * 0.511 - 0.054 * weight).clamp(-0.35, 0.65);
-    let look_knots = [
-        (-0.65, 0.04, 0.0),
-        (prep - 0.097, 0.143, 0.0),
-        (-0.045, -0.098, 0.0),
-        (0.32 * d, -0.171, 0.0),
-        (0.85 * d, 0.09, 0.0),
-        (touch, 0.208, 0.0),
-        (touch + 0.41, 0.021, 0.0),
-    ];
-    let head_pitch = eval_hermite(t, &look_knots) * weight;
+    let head_pitch = eval_hermite(t, &memo.look_knots) * weight;
 
     let mut pose = Pose {
         root_pos: Vec3::new(0.0, hip_y, root_z),
@@ -283,27 +369,23 @@ pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
     // Legs solved with IK against ground plane during load/landing and smooth airborne tuck.
-    // `sin^2(PI * z_norm)` has zero slope at both takeoff (`z = 0`) and landing (`z = 1`).
     let load_bump = (-((t - prep) / 0.14).powi(2)).exp();
     let land_bump = (-((t - touch) / 0.15).powi(2)).exp();
     let sin_air = (PI * z_norm).sin();
     let air_bell = sin_air * sin_air * airborne;
-    let floor_y = mix(0.0, -drop, smoother(f, 0.0, 1.0));
-    let stride_split_z = match params.kind {
+    let floor_y = mix(0.0, -memo.drop, smoother(f, 0.0, 1.0));
+    let stride_split_z = match memo.kind {
         JumpKind::Spring => 0.0,
         JumpKind::Stride => 0.18 * air_bell,
         JumpKind::Drop => 0.10 * air_bell,
     };
 
-    // Smooth heel rise when hip rises near/above standing rest at takeoff/landing,
-    // keeping IK comfortably below straight-leg singularity and strictly C1.
     let excess_y = hip_y - (floor_y + DEFAULT_HIPS_Y_M - 0.02);
     let toe_off_lift = 0.5 * (excess_y + (excess_y * excess_y + 0.0016).sqrt()) * weight;
-    let air_lift = (0.14 + 0.16 * gain) * air_bell + toe_off_lift;
+    let air_lift = (0.14 + 0.16 * memo.gain) * air_bell + toe_off_lift;
 
     for side in [-1.0_f32, 1.0_f32] {
         let ankle_x = side * (0.095 + 0.015 * weight);
-        // Feet remain planted at 0 / distance on the ground and track smoothly under the pelvis in flight.
         let ankle_z = mix(smooth_z, root_z, airborne) + side * stride_split_z;
         let foot_pitch = (0.36 * air_bell) * weight;
         let toe_pitch = (-0.25 * ease(t, -0.08, 0.02) * (1.0 - ease(t, 0.08, 0.20))) * weight;
@@ -324,21 +406,7 @@ pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
     }
 
     // Arm countermovement (`jump12.py::spring` `lift` style).
-    // Bound amplitude via smooth_min/smooth_max before envelope so high arm/energy never kinks C1.
-    let up_knots = [
-        (-0.68, -0.08, 0.0),
-        (-0.477, 0.095, 0.0),
-        (prep - 0.033, -0.838 * urge, 0.0),
-        (-0.104, -0.338, 0.0),
-        (0.0, 0.616 + 0.41 * gain, 0.0),
-        (d * 0.35, 1.338 + 0.499 * gain, 0.0),
-        (d * 0.79, 1.051 + 0.262 * gain, 0.0),
-        (touch + 0.054, -0.602 * urge, 0.0),
-        (touch + 0.281, 0.086, 0.0),
-        (touch + 0.477, -0.15, 0.0),
-        (touch + 0.681, -0.071, 0.0),
-    ];
-    let raw_arm_up = eval_hermite(t, &up_knots) * arm_scale;
+    let raw_arm_up = eval_hermite(t, &memo.up_knots) * memo.arm_scale;
     let bounded_arm_up = smooth_min(smooth_max(raw_arm_up, -1.1, 0.12), 2.2, 0.12) * weight;
     let elbow_bend = (0.35 + 0.32 * load_bump + 0.35 * land_bump + 0.20 * air_bell) * weight;
 
@@ -368,4 +436,23 @@ pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
         hip_height_m: hip_y,
         trunk_pitch_rad: trunk_pitch,
     }
+}
+
+/// Evaluates an analytical, zero-allocation jump pose at time `t_s` seconds relative to takeoff.
+///
+/// - `t_s < 0.0`: countermovement crouch and arm draw-back with IK-grounded feet.
+/// - `0.0 <= t_s <= flight_duration_s`: ballistic flight arc.
+/// - `t_s > flight_duration_s`: landing compression and recovery to standing.
+pub fn sample_jump(params: &JumpParams, t_s: f32) -> JumpSample {
+    let memo = JumpMemo::new(params);
+    sample_jump_from_memo(&memo, t_s)
+}
+
+/// Evaluates an analytical jump pose with zero-allocation [`Held<JumpMemo>`] memoization
+/// across steady [`JumpParams`] windows.
+///
+/// Output is bit-for-bit identical to [`sample_jump`].
+pub fn sample_jump_held(params: &JumpParams, t_s: f32, held: &mut Held<JumpMemo>) -> JumpSample {
+    let memo = held.get_or_compute(params, JumpMemo::new);
+    sample_jump_from_memo(memo, t_s)
 }
