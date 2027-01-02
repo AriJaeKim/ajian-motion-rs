@@ -8,6 +8,7 @@ use super::{
     weights::table,
 };
 use crate::digits::bone;
+use crate::types::Detail;
 use glam::{DMat3, DQuat as Q, DVec3 as V};
 use std::f64::consts::TAU;
 fn ray(p: f64, x: f64) -> V {
@@ -74,8 +75,8 @@ fn digits(q: &mut [Q; 51], w: usize, s: f64, grip: f64, learned: f64, weight: f6
         q[j] = q[bone(j).0] * v;
     }
 }
-fn regression<const N: usize>(x: &[f64]) -> [f64; N] {
-    let (c, s, w) = if N == 2 {
+fn regression<const N: usize, const STRIDE: usize>(x: &[f64]) -> [f64; N] {
+    let (c, s, w) = if STRIDE == 2 {
         (
             table("arms/planexc"),
             table("arms/planexs"),
@@ -88,11 +89,11 @@ fn regression<const N: usize>(x: &[f64]) -> [f64; N] {
             table("arms/palmweight"),
         )
     };
-    let mut y = std::array::from_fn(|i| w.at(x.len() * N + i));
+    let mut y = std::array::from_fn(|i| w.at(x.len() * STRIDE + i));
     for (j, z) in x.iter().enumerate() {
         let b = ((z - c.at(j)) / s.at(j)).clamp(-3.2, 3.2);
         for (i, v) in y.iter_mut().enumerate() {
-            *v += b * w.at(j * N + i);
+            *v += b * w.at(j * STRIDE + i);
         }
     }
     y
@@ -153,10 +154,11 @@ fn features(a: &[Step], i: usize, sign: f64, f: &[[f64; 9]]) -> [f64; 38] {
         ua * upper,
     ]
 }
-pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64]) {
+pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64], detail: Detail) {
     let n = a.len();
     let running = a.iter().any(|s| s.run > 0.);
     let sprint = a.iter().any(|s| s.power > 0.);
+    let with_digits = detail.includes_digits();
     for (j, k, sign, start) in [(6, 25, -1., 65), (25, 43, 1., 72)] {
         let drift = rng.series(t, 0.89, 0.018 * 0.85, 0.);
         let l = bone(j + 1).1.length();
@@ -180,7 +182,7 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
             })
             .collect();
         let plane: Vec<[f64; 2]> = (0..n)
-            .map(|i| regression(&features(a, i, sign, &f)[..26]))
+            .map(|i| regression::<2, 2>(&features(a, i, sign, &f)[..26]))
             .collect();
         let mut dirs = vec![[0.; 4]; n];
         let mut needs = vec![0.; n];
@@ -255,7 +257,7 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
             }
         }
         let mut lower = vec![V::ZERO; n];
-        let mut grip = vec![0.; n];
+        let mut grip = if with_digits { vec![0.; n] } else { Vec::new() };
         for (i, (s, q)) in a.iter().zip(world.iter_mut()).enumerate() {
             let [u, b, x, y] = dirs[i];
             let r = s.run;
@@ -286,10 +288,12 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
                 * Q::from_scaled_axis(along * (-sign * twist))
                 * align(rel * palm, along)
                 * rel;
-            grip[i] = 0.342
-                + 0.482 * r
-                + 0.028 * sign * (0.5 + 1.45 * t[i]).sin() * 0.85
-                + 0.037 * u.sin();
+            if with_digits {
+                grip[i] = 0.342
+                    + 0.482 * r
+                    + 0.028 * sign * (0.5 + 1.45 * t[i]).sin() * 0.85
+                    + 0.037 * u.sin();
+            }
             let top = local * top;
             let low = local * low;
             lower[i] = low;
@@ -312,16 +316,33 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
         }
         let mut values = vec![[0.; 7]; n];
         if running {
-            let raw: Vec<[f64; 7]> = a
-                .iter()
-                .enumerate()
-                .map(|(i, s)| {
-                    let y: [f64; 7] = regression(&features(a, i, sign, &f));
-                    std::array::from_fn(|k| mix(y[k], s.sprint[start + k], s.power * 0.916))
-                })
-                .collect();
-            for (i, v) in values.iter_mut().enumerate() {
-                *v = std::array::from_fn(|k| smooth(i, n, 0.031 * HZ, |j| raw[j][k]));
+            if with_digits {
+                let raw: Vec<[f64; 7]> = a
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let y = regression::<7, 7>(&features(a, i, sign, &f));
+                        std::array::from_fn(|k| mix(y[k], s.sprint[start + k], s.power * 0.916))
+                    })
+                    .collect();
+                for (i, v) in values.iter_mut().enumerate() {
+                    *v = std::array::from_fn(|k| smooth(i, n, 0.031 * HZ, |j| raw[j][k]));
+                }
+            } else {
+                // Skip channel 6 (digit-only curl regression) under Detail::Body.
+                let raw: Vec<[f64; 6]> = a
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| {
+                        let y = regression::<6, 7>(&features(a, i, sign, &f));
+                        std::array::from_fn(|k| mix(y[k], s.sprint[start + k], s.power * 0.916))
+                    })
+                    .collect();
+                for (i, v) in values.iter_mut().enumerate() {
+                    for k in 0..6 {
+                        v[k] = smooth(i, n, 0.031 * HZ, |j| raw[j][k]);
+                    }
+                }
             }
         }
         for (i, (s, q)) in a.iter().zip(world.iter_mut()).enumerate() {
@@ -344,20 +365,22 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
                 (s.run * (1. - s.change.arm_idle) * (1. - s.change.arm_rest)).clamp(0., 1.);
             q[j + 1] = q[j + 1].slerp(arm, amount);
             q[w] = q[w].slerp(rot, amount);
-            let mean = smooth(i, n, 0.24 * HZ, |j| values[j][6]);
-            let target = mix(
-                mean * 0.7 + curl * 0.3 + 0.104 + 0.13 * ease(s.pace, 2.5, 5.25),
-                0.51 * curl + 0.137,
-                s.power,
-            );
-            digits(
-                q,
-                w,
-                sign,
-                grip[i],
-                limit(target, if sprint { 0.24 } else { 0.31 }, 1.06, 0.056),
-                amount,
-            );
+            if with_digits {
+                let mean = smooth(i, n, 0.24 * HZ, |j| values[j][6]);
+                let target = mix(
+                    mean * 0.7 + curl * 0.3 + 0.104 + 0.13 * ease(s.pace, 2.5, 5.25),
+                    0.51 * curl + 0.137,
+                    s.power,
+                );
+                digits(
+                    q,
+                    w,
+                    sign,
+                    grip[i],
+                    limit(target, if sprint { 0.24 } else { 0.31 }, 1.06, 0.056),
+                    amount,
+                );
+            }
         }
     }
 }

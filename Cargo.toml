@@ -1,6 +1,6 @@
 [package]
 name = "ajian-motion"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 description = "Ajian Motion RS Realtime Engine: zero-allocation realtime procedural humanoid motion, fitted strides, and pose sampling"

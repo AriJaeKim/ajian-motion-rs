@@ -7,6 +7,7 @@ use super::{
     timeline::Step,
 };
 use crate::digits::{Pose51, bone};
+use crate::types::Detail;
 use glam::{DQuat as Q, DVec3 as V};
 /// Symmetric positive definite lower band, stored by column.
 fn cholesky<const B: usize>(a: &mut [[f64; B]], b: &mut [f64]) {
@@ -231,14 +232,14 @@ pub(super) fn solve(a: &mut [Step], feet: &mut [Vec<Foot>; 2], world: &[[Q; 51]]
         }
     }
 }
-pub(super) fn flight(a: &[Step], poses: &mut [Pose51]) -> Result<(), &'static str> {
+pub(super) fn flight(a: &[Step], poses: &mut [Pose51], detail: Detail) -> Result<(), &'static str> {
     let n = a.len();
     let mut band = vec![[0.; 3]; n];
     let mut rhs = vec![0.; n];
     let samples: Vec<_> = poses
         .iter()
         .map(|p| {
-            p.forward_kinematics()
+            p.forward_kinematics_with_detail(detail)
                 .map(crate::check::support)
                 .ok_or("invalid flight pose")
         })
