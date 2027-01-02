@@ -569,11 +569,16 @@ pub fn solve_arm_ik(
     // 2. C∞ reach soft-clamping inside [|upper - lower| + 0.035, upper + lower - 0.002].
     let delta = wrist_target - sh_world;
     let max_d = delta.x.abs().max(delta.y.abs()).max(delta.z.abs());
+    let fallback_dir = sanitize_unit_vec3(to_wrist_dir, q_chest_w * (la_off + hand_off));
     let (delta_dir, dist) = if max_d > 1e6 {
-        (sanitize_unit_vec3(delta / max_d, to_wrist_dir), 1e6)
+        (sanitize_unit_vec3(delta / max_d, fallback_dir), 1e6)
     } else {
-        let d_len = (delta.length_squared() + 1e-8).sqrt();
-        (delta / d_len, d_len)
+        let raw_d = delta.length();
+        if raw_d > 1e-4 {
+            (delta / raw_d, raw_d)
+        } else {
+            (fallback_dir, raw_d)
+        }
     };
     let max_reach = upper_len + lower_len - 0.002;
     let min_reach = (upper_len - lower_len).abs() + 0.035;

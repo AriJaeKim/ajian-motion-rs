@@ -30,11 +30,11 @@ pub fn quantize_f32_bits(x: f32, step: f32) -> u32 {
     canon_f32_bits(q)
 }
 
-/// Stack-allocated key builder packing scalars into `[u32; WORDS]`.
+/// Stack-allocated lossless key builder packing canonical scalars into `[u32; WORDS]`.
 ///
-/// Keys writing at most `WORDS` 32-bit words are stored 100% losslessly with zero hash
-/// collisions. Oversized composite keys (e.g., full rig descriptors) deterministically
-/// fold overflow words into the tail lanes via FNV-1a mixing.
+/// Every pushed word is stored bit-for-bit without hashing or lossy folding. Pushing more
+/// than `WORDS` 32-bit words panics so callers cannot silently introduce hash collisions;
+/// widen `WORDS` for larger composite keys (e.g., [`crate::retarget::RETARGET_KEY_WORDS`]).
 #[derive(Debug, Clone, Copy)]
 pub struct KeyPacker<const WORDS: usize = DEFAULT_KEY_WORDS> {
     words: [u32; WORDS],
@@ -57,20 +57,27 @@ impl<const WORDS: usize> KeyPacker<WORDS> {
         }
     }
 
+    /// Number of 32-bit words packed so far.
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.cursor
+    }
+
+    /// Returns `true` when no words have been pushed yet.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.cursor == 0
+    }
+
     #[inline]
     pub fn push_u32(&mut self, word: u32) -> &mut Self {
-        if self.cursor < WORDS {
-            self.words[self.cursor] = word;
-            self.cursor += 1;
-        } else if WORDS > 0 {
-            // Deterministic 128-bit (up to 4-lane) FNV-1a overflow fold for oversized
-            // composite keys (e.g. TargetRig + RetargetOptions), leaving <= WORDS keys lossless.
-            let lanes = if WORDS >= 4 { 4 } else { 1 };
-            let overflow_idx = self.cursor - WORDS;
-            let slot = WORDS - lanes + (overflow_idx % lanes);
-            self.words[slot] = (self.words[slot] ^ word).wrapping_mul(0x0100_0193);
-            self.cursor = self.cursor.wrapping_add(1);
-        }
+        assert!(
+            self.cursor < WORDS,
+            "KeyPacker<{WORDS}> capacity overflow at word {}: widen WORDS to keep keys lossless",
+            self.cursor
+        );
+        self.words[self.cursor] = word;
+        self.cursor += 1;
         self
     }
 
@@ -88,7 +95,7 @@ impl<const WORDS: usize> KeyPacker<WORDS> {
     pub fn push_opt_vec3(&mut self, v: Option<glam::Vec3>) -> &mut Self {
         match v {
             Some(vec) => self.push_u32(1).push_vec3(vec),
-            None => self.push_u32(0),
+            None => self.push_u32(0).push_u32(0).push_u32(0).push_u32(0),
         }
     }
 
@@ -155,9 +162,10 @@ impl<T, const WORDS: usize> Held<T, WORDS> {
         if self.value.is_some() && self.key == next_key {
             self.hits = self.hits.saturating_add(1);
         } else {
+            let value = compute(params);
             self.misses = self.misses.saturating_add(1);
             self.key = next_key;
-            self.value = Some(compute(params));
+            self.value = Some(value);
         }
         match self.value {
             Some(ref val) => val,

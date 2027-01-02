@@ -13,7 +13,9 @@ use ajian_motion::conversational_hands::Cue;
 use ajian_motion::digits::{Pose51, apply_analytical_grip};
 use ajian_motion::gait::{GaitMemo, GaitParams, evaluate_gait_held};
 use ajian_motion::gesture_pose::{apply_with_detail, plan_scene};
-use ajian_motion::retarget::{RetargetMemo, RetargetOptions, TargetRig, retarget_pose_held};
+use ajian_motion::retarget::{
+    RETARGET_KEY_WORDS, RetargetMemo, RetargetOptions, TargetRig, retarget_pose_held,
+};
 use ajian_motion::skills::{
     jump::{JumpMemo, JumpParams, sample_jump_held},
     kin::{ArmIkTarget, solve_arm_ik, upper_chest_world_frame},
@@ -88,8 +90,8 @@ fn slice2a_core_infra_hot_paths_perform_zero_heap_allocations() {
     let plan = plan_scene(&cues, &[]).unwrap();
 
     let mut gait_held: Held<GaitMemo> = Held::new();
-    let mut retarget_held_full: Held<RetargetMemo> = Held::new();
-    let mut retarget_held_body: Held<RetargetMemo> = Held::new();
+    let mut retarget_held_full: Held<RetargetMemo, RETARGET_KEY_WORDS> = Held::new();
+    let mut retarget_held_body: Held<RetargetMemo, RETARGET_KEY_WORDS> = Held::new();
     let mut stair_held: Held<StairMemo> = Held::new();
     let mut jump_held: Held<JumpMemo> = Held::new();
     let mut vault_held: Held<VaultMemo> = Held::new();

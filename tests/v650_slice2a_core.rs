@@ -1,4 +1,5 @@
-use core::f32::consts::{FRAC_PI_4, PI, TAU};
+use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use ajian_motion::compose::Side;
 use ajian_motion::conversational_hands::Cue;
@@ -9,7 +10,8 @@ use ajian_motion::held::{
     DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey, canon_f32_bits, quantize_f32_bits,
 };
 use ajian_motion::retarget::{
-    RetargetMemo, RetargetOptions, TargetRig, retarget_pose_held, retarget_pose_with_options,
+    RETARGET_KEY_WORDS, RetargetMemo, RetargetOptions, TargetRig, retarget_pose,
+    retarget_pose_held, retarget_pose_with_options,
 };
 use ajian_motion::rig::{RestRig, forward_kinematics, orient_yzx};
 use ajian_motion::skills::{
@@ -375,7 +377,7 @@ fn held_evaluators_hit_steady_windows_invalidate_on_mutation_and_match_stateless
     assert_eq!(gait_held.misses(), 2);
 
     // 2. Retarget (Full and Body)
-    let mut retarget_held: Held<RetargetMemo> = Held::new();
+    let mut retarget_held: Held<RetargetMemo, RETARGET_KEY_WORDS> = Held::new();
     let target = TargetRig::canonical_t_pose();
     let mut opts = RetargetOptions::default();
     for i in 0..64 {
@@ -648,5 +650,209 @@ fn solve_arm_ik_fuzz_nan_inf_extreme_and_degenerate_inputs() {
             "case {i}: non-finite solved wrist {solved:?}"
         );
         assert_pose_unit_finite(&pose, "solve_arm_ik fuzz");
+    }
+}
+
+#[test]
+fn retarget_held_lossless_key_never_collides_on_x_mirror_or_opposite_rotations() {
+    let src = evaluate_gait(&GaitParams::default(), 0.85, 2.1, 0.2);
+    let opts = RetargetOptions::default();
+    let mut held: Held<RetargetMemo, RETARGET_KEY_WORDS> = Held::new();
+
+    // (a) X-mirrored asymmetric rig: from_rest_positions(p) vs from_right_handed_positions(p).
+    // Asymmetric rest pose ensures the two rigs produce genuinely distinct retargeted poses.
+    let mut asym_pos = TargetRig::canonical_a_pose(0.45, false).rest_positions;
+    asym_pos[JointId::LeftLowerArm as usize] += Vec3::new(-0.04, 0.06, 0.05);
+    asym_pos[JointId::LeftHand as usize] += Vec3::new(-0.08, 0.11, 0.09);
+    asym_pos[JointId::RightLowerArm as usize] += Vec3::new(0.02, -0.05, -0.03);
+    asym_pos[JointId::RightHand as usize] += Vec3::new(0.05, -0.09, -0.04);
+
+    let rig_lh = TargetRig::from_rest_positions(asym_pos);
+    let rig_rh = TargetRig::from_right_handed_positions(asym_pos);
+    let expected_lh = retarget_pose(&src, &rig_lh);
+    let expected_rh = retarget_pose(&src, &rig_rh);
+    assert_ne!(
+        expected_lh, expected_rh,
+        "asymmetric rig and X-mirror should retarget differently"
+    );
+
+    assert_eq!(
+        retarget_pose_held(&src, &rig_lh, &opts, &mut held),
+        expected_lh
+    );
+    assert_eq!((held.misses(), held.hits()), (1, 0));
+    assert_eq!(
+        retarget_pose_held(&src, &rig_rh, &opts, &mut held),
+        expected_rh
+    );
+    assert_eq!((held.misses(), held.hits()), (2, 0));
+    assert_eq!(
+        retarget_pose_held(&src, &rig_rh, &opts, &mut held),
+        expected_rh
+    );
+    assert_eq!((held.misses(), held.hits()), (2, 1));
+    assert_eq!(
+        retarget_pose_held(&src, &rig_lh, &opts, &mut held),
+        expected_lh
+    );
+    assert_eq!((held.misses(), held.hits()), (3, 1));
+
+    // (b) Paired +/-90 deg forearm rest rotations (previously collided under odd FNV-1a folding).
+    let mut rots_a = [Quat::IDENTITY; JointId::COUNT];
+    rots_a[JointId::LeftLowerArm as usize] = Quat::from_rotation_x(FRAC_PI_2);
+    rots_a[JointId::RightLowerArm as usize] = Quat::from_rotation_x(-FRAC_PI_2);
+
+    let mut rots_b = [Quat::IDENTITY; JointId::COUNT];
+    rots_b[JointId::LeftLowerArm as usize] = Quat::from_rotation_x(-FRAC_PI_2);
+    rots_b[JointId::RightLowerArm as usize] = Quat::from_rotation_x(FRAC_PI_2);
+
+    let rig_rot_a = TargetRig::canonical_t_pose().with_rest_rotations(rots_a);
+    let rig_rot_b = TargetRig::canonical_t_pose().with_rest_rotations(rots_b);
+    let expected_a = retarget_pose(&src, &rig_rot_a);
+    let expected_b = retarget_pose(&src, &rig_rot_b);
+    assert_ne!(
+        expected_a, expected_b,
+        "paired +/-90 deg forearm rest rotations should retarget differently"
+    );
+
+    assert_eq!(
+        retarget_pose_held(&src, &rig_rot_a, &opts, &mut held),
+        expected_a
+    );
+    assert_eq!((held.misses(), held.hits()), (4, 1));
+    assert_eq!(
+        retarget_pose_held(&src, &rig_rot_b, &opts, &mut held),
+        expected_b
+    );
+    assert_eq!((held.misses(), held.hits()), (5, 1));
+    assert_eq!(
+        retarget_pose_held(&src, &rig_rot_a, &opts, &mut held),
+        expected_a
+    );
+    assert_eq!((held.misses(), held.hits()), (6, 1));
+
+    // (c) KeyPacker disallows silent lossy overflow by panicking past WORDS.
+    let overflow = catch_unwind(|| {
+        let mut p = KeyPacker::<2>::new();
+        p.push_u32(1).push_u32(2).push_u32(3);
+    });
+    assert!(
+        overflow.is_err(),
+        "KeyPacker must panic on overflow instead of silently folding"
+    );
+}
+
+#[test]
+fn held_get_or_compute_is_panic_safe() {
+    let mut cell: Held<u32> = Held::new();
+    assert_eq!(*cell.get_or_compute(&PairKey(1.0, 2.0), |_| 10), 10);
+    assert_eq!((cell.misses(), cell.hits()), (1, 0));
+
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _ = cell.get_or_compute(&PairKey(3.0, 4.0), |_| panic!("intentional compute panic"));
+    }));
+    assert!(panicked.is_err());
+
+    // Previous valid key/value must remain intact and NOT be rebound to the panicked key.
+    assert_eq!(*cell.get_or_compute(&PairKey(1.0, 2.0), |_| 999), 10);
+    assert_eq!((cell.misses(), cell.hits()), (1, 1));
+
+    // Querying the key that panicked must miss and compute its own value instead of returning 10.
+    assert_eq!(*cell.get_or_compute(&PairKey(3.0, 4.0), |_| 20), 20);
+    assert_eq!((cell.misses(), cell.hits()), (2, 1));
+}
+
+#[test]
+fn solve_arm_ik_coincident_and_near_socket_targets_enforce_min_reach() {
+    let rig = RestRig::default();
+
+    for side in [-1.0_f32, 1.0_f32] {
+        let (upper, lower, hand) = if side < 0.0 {
+            (
+                JointId::LeftUpperArm,
+                JointId::LeftLowerArm,
+                JointId::LeftHand,
+            )
+        } else {
+            (
+                JointId::RightUpperArm,
+                JointId::RightLowerArm,
+                JointId::RightHand,
+            )
+        };
+        let upper_len = rig.offset(lower).length();
+        let lower_len = rig.offset(hand).length();
+        let min_reach = (upper_len - lower_len).abs() + 0.035;
+
+        // First find the exact clavicle-coupled shoulder socket position for a target near the socket.
+        let probe_pose = Pose::default();
+        let (uc_pos, uc_rot) = upper_chest_world_frame(&probe_pose);
+        let (rest_fk, _) = forward_kinematics(&rig, &probe_pose);
+        let mut socket_pos = rest_fk[upper as usize];
+        for _ in 0..4 {
+            let mut tmp = Pose::default();
+            let _ = solve_arm_ik(
+                &mut tmp,
+                uc_rot,
+                uc_pos,
+                ArmIkTarget {
+                    side,
+                    wrist_world: socket_pos,
+                    hand_world_rot: Quat::IDENTITY,
+                    elbow_pole_local: Vec3::new(side * 0.65, -0.55, -0.52),
+                    weight: 1.0,
+                },
+            );
+            let (fk_pos, _) = forward_kinematics(&rig, &tmp);
+            socket_pos = fk_pos[upper as usize];
+        }
+
+        // Exact coincident target (0 m) and sub-1e-4 m offsets must all enforce min_reach cleanly
+        // along the deterministic unit fallback without popping.
+        let mut prev_solved: Option<Vec3> = None;
+        for offset in [
+            Vec3::ZERO,
+            Vec3::new(side * 1e-6, 0.0, 0.0),
+            Vec3::new(side * 5e-5, 2e-5, -1e-5),
+            Vec3::new(0.0, -8e-5, 0.0),
+        ] {
+            let mut pose = Pose::default();
+            let solved = solve_arm_ik(
+                &mut pose,
+                uc_rot,
+                uc_pos,
+                ArmIkTarget {
+                    side,
+                    wrist_world: socket_pos + offset,
+                    hand_world_rot: Quat::IDENTITY,
+                    elbow_pole_local: Vec3::new(side * 0.65, -0.55, -0.52),
+                    weight: 1.0,
+                },
+            );
+            assert_pose_unit_finite(&pose, "solve_arm_ik coincident");
+
+            let (fk_pos, _) = forward_kinematics(&rig, &pose);
+            let actual_socket = fk_pos[upper as usize];
+            let actual_hand = fk_pos[hand as usize];
+            assert!(
+                (actual_hand - solved).length() < 1e-5,
+                "solved wrist {solved:?} != FK {actual_hand:?}"
+            );
+
+            let span = (actual_hand - actual_socket).length();
+            assert!(
+                span >= min_reach - 1e-4,
+                "side={side} offset={offset:?}: wrist-to-socket span {span:.5} < min_reach {min_reach:.5}"
+            );
+
+            if let Some(prev) = prev_solved {
+                assert!(
+                    (solved - prev).length() < 1e-3,
+                    "side={side} offset={offset:?}: coincident fallback popped by {:.5} m",
+                    (solved - prev).length()
+                );
+            }
+            prev_solved = Some(solved);
+        }
     }
 }

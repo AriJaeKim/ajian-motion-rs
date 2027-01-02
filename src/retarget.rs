@@ -21,7 +21,7 @@
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-use crate::held::{DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey};
+use crate::held::{Held, KeyPacker, SteadyKey};
 use crate::rig::{RestRig, align_vectors, safe_normalize_quat};
 pub use crate::types::TOPOLOGICAL_ORDER;
 use crate::types::{Detail, JointId, Pose};
@@ -96,6 +96,9 @@ impl TargetRig {
     /// Constructs a VRM 1.0 normalized target rig from right-handed glTF / VRM 1.0 / Bevy
     /// rest-pose world joint positions (`+X` actor left, `+Y` up, `+Z` forward), reflecting
     /// `X -> -X` into Ajian's internal coordinate frame (`+X` actor right, `+Y` up, `+Z` forward).
+    ///
+    /// Note: chained [`Self::with_fingers`] and [`Self::with_rest_rotations`] expect values
+    /// already in Ajian space (`+X` actor right, `+Y` up, `+Z` forward).
     pub fn from_right_handed_positions(rest_positions_rh: [Vec3; JointId::COUNT]) -> Self {
         let mut rest_positions = [Vec3::ZERO; JointId::COUNT];
         for (dst, &src) in rest_positions.iter_mut().zip(rest_positions_rh.iter()) {
@@ -502,8 +505,18 @@ const LIMB_SEGMENTS: [(JointId, JointId); 8] = [
     (JointId::RightLowerLeg, JointId::RightFoot),
 ];
 
-/// Frame-invariant retargeting geometry cached in [`Held<RetargetMemo>`] across steady
-/// `(TargetRig, RetargetOptions)` windows.
+/// Exact lossless stack key width in 32-bit words for [`retarget_pose_held`]:
+/// 4 option words + 22 target positions (66) + 22 target rotations (88)
+/// + 6 optional target finger positions (24) + 22 source positions (66)
+/// + 6 optional source finger positions (24) = 272 words.
+pub const RETARGET_KEY_WORDS: usize =
+    4 + JointId::COUNT * 3 + JointId::COUNT * 4 + 6 * 4 + JointId::COUNT * 3 + 6 * 4;
+
+/// Convenience alias for a lossless [`Held`] cell storing [`RetargetMemo`].
+pub type RetargetHeld = Held<RetargetMemo, RETARGET_KEY_WORDS>;
+
+/// Frame-invariant retargeting geometry cached in [`Held<RetargetMemo, RETARGET_KEY_WORDS>`]
+/// across steady `(TargetRig, RetargetOptions)` windows.
 #[derive(Debug, Clone, Copy)]
 pub struct RetargetMemo {
     tgt_rest_world: [Quat; JointId::COUNT],
@@ -626,9 +639,9 @@ struct RetargetKey<'a> {
     options: &'a RetargetOptions,
 }
 
-impl SteadyKey<DEFAULT_KEY_WORDS> for RetargetKey<'_> {
-    fn steady_key(&self) -> [u32; DEFAULT_KEY_WORDS] {
-        let mut p = KeyPacker::<DEFAULT_KEY_WORDS>::new();
+impl SteadyKey<RETARGET_KEY_WORDS> for RetargetKey<'_> {
+    fn steady_key(&self) -> [u32; RETARGET_KEY_WORDS] {
+        let mut p = KeyPacker::<RETARGET_KEY_WORDS>::new();
         p.push_bool(self.options.scale_root_translation)
             .push_bool(self.options.align_limb_rest_pose)
             .push_bool(self.options.align_hand_palm_basis)
@@ -658,6 +671,7 @@ impl SteadyKey<DEFAULT_KEY_WORDS> for RetargetKey<'_> {
                 .push_opt_vec3(f.middle_proximal)
                 .push_opt_vec3(f.little_proximal);
         }
+        debug_assert_eq!(p.len(), RETARGET_KEY_WORDS);
         p.finish()
     }
 }
@@ -758,15 +772,16 @@ pub fn retarget_pose_with_options(
     retarget_pose_from_memo(source, &memo)
 }
 
-/// Retargets a single [`Pose`] onto `target` with zero-allocation [`Held<RetargetMemo>`]
-/// memoization across steady `(TargetRig, RetargetOptions)` windows.
+/// Retargets a single [`Pose`] onto `target` with zero-allocation lossless
+/// [`Held<RetargetMemo, RETARGET_KEY_WORDS>`] memoization across steady
+/// `(TargetRig, RetargetOptions)` windows.
 ///
 /// Output is bit-for-bit identical to [`retarget_pose_with_options`].
 pub fn retarget_pose_held(
     source: &Pose,
     target: &TargetRig,
     options: &RetargetOptions,
-    held: &mut Held<RetargetMemo>,
+    held: &mut Held<RetargetMemo, RETARGET_KEY_WORDS>,
 ) -> Pose {
     let key = RetargetKey { target, options };
     let memo = held.get_or_compute(&key, |k| RetargetMemo::new(k.target, k.options));
