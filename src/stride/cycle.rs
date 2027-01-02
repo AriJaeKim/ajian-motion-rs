@@ -1,8 +1,10 @@
 //! Seamless periodic locomotion and analytical skill cycle synthesis.
 //!
 //! Generates endpoint-inclusive (`M + 1` frames on `[0, period_s]`, `M >= 12`) loops with
-//! exact `C^0`, `C^1`, and `C^2` wrap closure across `0 == period_s`, compatible directly with
-//! [`crate::check::measure`] and zero-allocation realtime sampling via [`Cycle::sample`].
+//! exact `C^0` wrap closure across `0 == period_s` and smooth frame-resolution resampling
+//! (quintic `2K`-cycle cross-fade on fitted strides; periodic analytical phase evaluation on
+//! skills), compatible directly with [`crate::check::measure`] and zero-allocation piecewise
+//! linear/SLERP realtime sampling via [`Cycle::sample`].
 
 use std::f64::consts::TAU;
 
@@ -29,6 +31,9 @@ use crate::types::Detail;
 
 /// Minimum frames per generated loop (`M >= 12`).
 const MIN_LOOP_FRAMES: usize = 12;
+
+/// Maximum frames per generated cycle to prevent runaway allocations on near-static speeds.
+const MAX_CYCLE_FRAMES: usize = 65_536;
 
 /// Root translation handling across a generated [`Cycle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -75,7 +80,7 @@ pub enum CycleSpec {
     },
 }
 
-/// Seamless periodic motion loop with verified zero seam discontinuity.
+/// Periodic motion loop with exact `C^0` wrap closure and zero-allocation realtime sampling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cycle {
     /// Endpoint-inclusive frames (`M + 1` samples on `[0, period_s]`, `M >= 12`).
@@ -89,6 +94,8 @@ pub struct Cycle {
     pub cycle_translation_m: DVec3,
     /// Root mode applied to `frames`.
     pub root_mode: CycleRootMode,
+    /// Detail level used when synthesizing and sampling this cycle.
+    pub detail: Detail,
 }
 
 impl Cycle {
@@ -133,7 +140,11 @@ impl Cycle {
 
     /// Evaluates the periodic loop at arbitrary time `time_s` (seconds) with zero heap allocations.
     ///
-    /// - Wraps smoothly across `0` and multiples of [`Self::period_s`] (including negative times).
+    /// - Uses piecewise linear root interpolation and shortest-arc quaternion SLERP between
+    ///   adjacent baked frames, wrapping with exact `C^0` closure across `0` and multiples of
+    ///   [`Self::period_s`] (including negative times).
+    /// - Under [`Detail::Body`], iterates only [`BODY_PACKED_INDICES`] and leaves all 30 digit
+    ///   joints at [`DQuat::IDENTITY`] with zero digit quaternion work.
     /// - Under [`CycleRootMode::Advancing`], adds `floor(time_s / period_s) * cycle_translation_m`
     ///   to `root_pos` while guarding against non-finite overflow on extreme timestamps.
     /// - Sanitizes non-finite inputs (`NaN`, `±Inf`) and always returns finite root positions and
@@ -145,7 +156,7 @@ impl Cycle {
         }
         let m = self.frames.len() - 1;
         if m == 0 || !self.period_s.is_finite() || self.period_s <= 0.0 {
-            return sanitize_pose51(&self.frames[0]);
+            return sanitize_pose51(&self.frames[0], self.detail);
         }
 
         let cycles_f = if time_s.is_finite() {
@@ -184,20 +195,19 @@ impl Cycle {
             }
         }
 
+        let same_frame = i0 == i1;
         let mut rotations = [DQuat::IDENTITY; JOINTS];
-        for j in 0..JOINTS {
-            let qa = unit(a.rotations[j]).unwrap_or(DQuat::IDENTITY);
-            if alpha <= 0.0 || i0 == i1 {
-                rotations[j] = qa;
-                continue;
+        match self.detail {
+            Detail::Full => {
+                for (j, slot) in rotations.iter_mut().enumerate() {
+                    *slot = sample_joint(a.rotations[j], b.rotations[j], alpha, same_frame);
+                }
             }
-            let qb = unit(b.rotations[j]).unwrap_or(DQuat::IDENTITY);
-            if qa == qb {
-                rotations[j] = qa;
-                continue;
+            Detail::Body => {
+                for &j in &BODY_PACKED_INDICES {
+                    rotations[j] = sample_joint(a.rotations[j], b.rotations[j], alpha, same_frame);
+                }
             }
-            let qb_aligned = if qa.dot(qb) < 0.0 { -qb } else { qb };
-            rotations[j] = unit(qa.slerp(qb_aligned, alpha)).unwrap_or(DQuat::IDENTITY);
         }
 
         Pose51 {
@@ -301,9 +311,10 @@ fn build_fitted_stride_cycle(
     let k = cycles as f64;
     let is_run = gait != Gait::Walk;
     let cad_nom = stats(speed_mps, is_run)[0].max(60.0);
-    // Pad generously so stochastic cadence drift never starves the 2K-cycle window.
+    // Pad generously so stochastic cadence drift never starves the 2K-cycle window,
+    // including slow 8-cycle walks down to 0.85 m/s.
     let f_stride_min = (cad_nom * 0.88) / 120.0;
-    let seconds = ((2.0 * k + 1.75) / f_stride_min).clamp(2.6, 18.0);
+    let seconds = ((2.0 * k + 1.75) / f_stride_min).clamp(2.6, 28.0);
     let raw_count = (seconds * HZ).round_ties_even() as usize + 1;
 
     // Constant-speed straight trajectory keeps Walk, Run, and Sprint in pure steady state
@@ -376,7 +387,8 @@ fn build_fitted_stride_cycle(
 
     // Phase-locked 2K-cycle quintic cross-fade:
     //   P~(s) = blend(G(u + K), G(u), w(s)),  w(s) = 6s^5 - 15s^4 + 10s^3
-    // guarantees exact C^0, C^1, and C^2 continuity across s = 0 == 1.
+    // produces exact C^0 wrap closure at s = 0 == 1 and smooth frame-resolution transitions
+    // across the seam (piecewise Catmull-Rom resampling and linear/SLERP sampling).
     let mut frames = Vec::with_capacity(m + 1);
     for i in 0..=m {
         let s = (i as f64) / (m as f64);
@@ -473,8 +485,11 @@ fn build_stairs_cycle(
 
     let single_dz = 2.0 * skip * tread;
     let single_dy = 2.0 * skip * rise;
-    let single_period_s = (single_dz / speed).max(0.4);
-    let m = (((cycles as f64) * single_period_s * hz_f).round() as usize).max(MIN_LOOP_FRAMES);
+    let single_period_s = single_dz / speed;
+    let m = ((cycles as f64) * single_period_s * hz_f).round() as usize;
+    if m < MIN_LOOP_FRAMES {
+        return Err("sample rate too low for requested stair cycle speed");
+    }
     let period_s = (m as f64) / hz_f;
     let cycle_translation_m = DVec3::new(
         0.0,
@@ -563,13 +578,21 @@ fn build_ladder_cycle(
         return Err("invalid cycle count");
     }
     let rung_spacing = f64::from(sanitize_f32(params.rung_spacing_m, 0.30, 0.20, 0.42));
-    let speed = f64::from(sanitize_f32(params.climb_speed_mps, 0.60, -1.50, 1.50));
-    let single_period_s = if speed.abs() > 0.05 {
-        (2.0 * rung_spacing / speed.abs()).clamp(0.4, 4.0)
-    } else {
+    let speed_f32 = sanitize_f32(params.climb_speed_mps, 0.60, -1.50, 1.50);
+    let is_static = speed_f32.abs() <= 1e-6;
+    let single_period_s = if is_static {
         1.5
+    } else {
+        (2.0 * rung_spacing) / f64::from(speed_f32.abs())
     };
-    let m = (((cycles as f64) * single_period_s * hz_f).round() as usize).max(MIN_LOOP_FRAMES);
+    let raw_m = (cycles as f64) * single_period_s * hz_f;
+    if !raw_m.is_finite() || raw_m > (MAX_CYCLE_FRAMES as f64) {
+        return Err("ladder climb speed too slow for cycle frame budget");
+    }
+    let m = raw_m.round() as usize;
+    if m < MIN_LOOP_FRAMES {
+        return Err("sample rate too low for requested ladder cycle speed");
+    }
     let period_s = (m as f64) / hz_f;
 
     let mut held: Held<LadderMemo> = Held::new();
@@ -666,24 +689,55 @@ fn finalize_cycle_frames(
     }
 
     // Normalize rotations and enforce quaternion hemisphere continuity across i = 0..=m.
-    for rot in &mut frames[0].rotations {
-        *rot = unit(*rot).ok_or("non-finite cycle pose")?;
-    }
-    for i in 1..=m {
-        for j in 0..JOINTS {
-            let mut q = unit(frames[i].rotations[j]).ok_or("non-finite cycle pose")?;
-            if q.dot(frames[i - 1].rotations[j]) < 0.0 {
-                q = -q;
+    // Under Detail::Body, skip all 30 digit slots (leaving them at DQuat::IDENTITY).
+    match detail {
+        Detail::Full => {
+            for rot in &mut frames[0].rotations {
+                *rot = unit(*rot).ok_or("non-finite cycle pose")?;
             }
-            frames[i].rotations[j] = q;
+            for i in 1..=m {
+                for j in 0..JOINTS {
+                    let mut q = unit(frames[i].rotations[j]).ok_or("non-finite cycle pose")?;
+                    if q.dot(frames[i - 1].rotations[j]) < 0.0 {
+                        q = -q;
+                    }
+                    frames[i].rotations[j] = q;
+                }
+            }
+        }
+        Detail::Body => {
+            for &j in &BODY_PACKED_INDICES {
+                frames[0].rotations[j] =
+                    unit(frames[0].rotations[j]).ok_or("non-finite cycle pose")?;
+            }
+            for i in 1..=m {
+                for &j in &BODY_PACKED_INDICES {
+                    let mut q = unit(frames[i].rotations[j]).ok_or("non-finite cycle pose")?;
+                    if q.dot(frames[i - 1].rotations[j]) < 0.0 {
+                        q = -q;
+                    }
+                    frames[i].rotations[j] = q;
+                }
+            }
         }
     }
 
-    // Exact endpoint closure in the matching quaternion hemisphere.
+    // Exact C^0 endpoint closure in the matching quaternion hemisphere.
     let mut end = frames[0];
-    for j in 0..JOINTS {
-        if end.rotations[j].dot(frames[m - 1].rotations[j]) < 0.0 {
-            end.rotations[j] = -end.rotations[j];
+    match detail {
+        Detail::Full => {
+            for j in 0..JOINTS {
+                if end.rotations[j].dot(frames[m - 1].rotations[j]) < 0.0 {
+                    end.rotations[j] = -end.rotations[j];
+                }
+            }
+        }
+        Detail::Body => {
+            for &j in &BODY_PACKED_INDICES {
+                if end.rotations[j].dot(frames[m - 1].rotations[j]) < 0.0 {
+                    end.rotations[j] = -end.rotations[j];
+                }
+            }
         }
     }
     if root_mode == CycleRootMode::Advancing {
@@ -704,6 +758,7 @@ fn finalize_cycle_frames(
         hz,
         cycle_translation_m,
         root_mode,
+        detail,
     })
 }
 
@@ -838,16 +893,39 @@ fn blend_pose51(a: &Pose51, b: &Pose51, w: f64, detail: Detail) -> Pose51 {
     }
 }
 
+#[inline(always)]
+fn sample_joint(qa_raw: DQuat, qb_raw: DQuat, alpha: f64, same_frame: bool) -> DQuat {
+    let qa = unit(qa_raw).unwrap_or(DQuat::IDENTITY);
+    if alpha <= 0.0 || same_frame {
+        return qa;
+    }
+    let qb = unit(qb_raw).unwrap_or(DQuat::IDENTITY);
+    if qa == qb {
+        return qa;
+    }
+    let qb_aligned = if qa.dot(qb) < 0.0 { -qb } else { qb };
+    unit(qa.slerp(qb_aligned, alpha)).unwrap_or(DQuat::IDENTITY)
+}
+
 #[inline]
-fn sanitize_pose51(p: &Pose51) -> Pose51 {
+fn sanitize_pose51(p: &Pose51, detail: Detail) -> Pose51 {
     let root_pos = if p.root_pos.is_finite() {
         p.root_pos
     } else {
         DVec3::new(0.0, 0.91, 0.0)
     };
     let mut rotations = [DQuat::IDENTITY; JOINTS];
-    for (j, slot) in rotations.iter_mut().enumerate() {
-        *slot = unit(p.rotations[j]).unwrap_or(DQuat::IDENTITY);
+    match detail {
+        Detail::Full => {
+            for (j, slot) in rotations.iter_mut().enumerate() {
+                *slot = unit(p.rotations[j]).unwrap_or(DQuat::IDENTITY);
+            }
+        }
+        Detail::Body => {
+            for &j in &BODY_PACKED_INDICES {
+                rotations[j] = unit(p.rotations[j]).unwrap_or(DQuat::IDENTITY);
+            }
+        }
     }
     Pose51 {
         root_pos,

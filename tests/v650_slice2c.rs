@@ -1,7 +1,9 @@
 //! Comprehensive unit & property test suite for v6.5.0 Slice 2C:
 //! - `Detail::Body` vs `Detail::Full` parity on `stride::{generate_with_detail, route_with_detail, cycle_with_detail}`
-//! - `stride::Cycle` wrap continuity (`C^0`/`C^1`/`C^2`), `CycleRootMode`, `CycleSpec`, `tile()` + `check::measure`
-//! - `Cycle::sample` exactness, periodicity, advancing progression, and NaN/Inf/extreme fuzzing
+//! - `stride::Cycle` exact `C^0` wrap closure and smooth frame-resolution transitions, `CycleRootMode`, `CycleSpec`, `tile()` + `check::measure`
+//! - `Cycle::sample` exactness, periodicity, advancing progression, `Detail::Body` zero-digit path, and NaN/Inf/extreme fuzzing
+//! - `Stairs` and `LadderClimb` speed-honoring invariants across parameter limits
+//! - `FittedStride` speed/cycle/seed sweep across Walk/Run/Sprint and `cycles = 1..=8`
 //! - `Held<T>` bit-for-bit parity and per-field invalidation across every single field of
 //!   `GaitParams`/`GaitSteadyInput`, `StairParams`, `JumpParams`, and `VaultParams`.
 
@@ -230,9 +232,20 @@ fn stride_detail_body_matches_full_on_generate_route_and_cycle() {
         }
 
         let body = cycle_with_detail(gait, speed, 1, 244, Detail::Body).expect("cycle Body");
+        assert_eq!(explicit_full.detail, Detail::Full);
+        assert_eq!(body.detail, Detail::Body);
         assert_eq!(body.period_s, explicit_full.period_s);
         assert_eq!(body.hz, explicit_full.hz);
         assert_body_parity(&explicit_full.frames, &body.frames, exact_root, label);
+
+        // Verify Cycle::sample under Detail::Body skips digit work (digits stay IDENTITY)
+        // and matches Detail::Full on all 21 body joints at fractional timestamps.
+        for frac in [0.13, 0.37, 0.61, 0.89] {
+            let t = frac * body.period_s;
+            let sf = explicit_full.sample(t);
+            let sb = body.sample(t);
+            assert_body_parity(&[sf], &[sb], exact_root, &format!("{label} sample({frac})"));
+        }
     }
 
     // 4. LadderClimb cycle_spec: Full applies analytical rung grip, Body skips digits.
@@ -956,4 +969,403 @@ fn held_memos_bit_parity_and_invalidation_on_every_parameter_field() {
     let p_nan_b = evaluate_gait_held(&base_gait, 0.2, nan_b, nan_b, &mut nan_held);
     assert_eq!(p_nan_a, p_nan_b);
     assert_eq!((nan_held.misses(), nan_held.hits()), (2, 2));
+}
+
+#[test]
+fn stride_cycle_stairs_and_ladder_honor_requested_speed_across_range() {
+    // 1. Stairs: verify cycle_translation_m.z / period_s honors requested speed across [0.688, 3.15].
+    let stair_cases: [(&str, StairParams, u32, u32); 9] = [
+        (
+            "Stairs min speed 0.688",
+            StairParams {
+                speed_mps: 0.688,
+                ..StairParams::default()
+            },
+            1,
+            60,
+        ),
+        ("Stairs default speed 1.154", StairParams::default(), 1, 60),
+        (
+            "Stairs fast ascent 2.20",
+            StairParams {
+                speed_mps: 2.20,
+                run_blend: 0.5,
+                ..StairParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Stairs max speed 3.15 @ 60Hz",
+            StairParams {
+                speed_mps: 3.15,
+                run_blend: 1.0,
+                ..StairParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Stairs max speed 3.15 descent @ 120Hz",
+            StairParams {
+                rise_m: -0.176,
+                speed_mps: 3.15,
+                run_blend: 1.0,
+                ..StairParams::default()
+            },
+            1,
+            120,
+        ),
+        (
+            "Stairs min tread 0.249 max speed 3.15 @ 120Hz",
+            StairParams {
+                tread_m: 0.249,
+                speed_mps: 3.15,
+                run_blend: 1.0,
+                ..StairParams::default()
+            },
+            1,
+            120,
+        ),
+        (
+            "Stairs min tread 0.249 max speed 3.15 2cyc @ 60Hz",
+            StairParams {
+                tread_m: 0.249,
+                speed_mps: 3.15,
+                run_blend: 1.0,
+                ..StairParams::default()
+            },
+            2,
+            60,
+        ),
+        (
+            "Stairs max tread 0.463 skip 2 min speed 0.688",
+            StairParams {
+                tread_m: 0.463,
+                rise_m: 0.232,
+                speed_mps: 0.688,
+                skip: 2,
+                ..StairParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Stairs max tread 0.463 skip 2 max speed 3.15",
+            StairParams {
+                tread_m: 0.463,
+                speed_mps: 3.15,
+                skip: 2,
+                run_blend: 1.0,
+                ..StairParams::default()
+            },
+            1,
+            60,
+        ),
+    ];
+
+    for (label, params, cycles, hz) in stair_cases {
+        let c = cycle_spec(
+            &CycleSpec::Stairs { params, cycles },
+            hz,
+            CycleRootMode::Advancing,
+            Detail::Body,
+        )
+        .unwrap_or_else(|e| panic!("{label}: unexpected error: {e}"));
+
+        let m = c.loop_frames().len();
+        assert!(m >= 12, "{label}: expected m >= 12, got {m}");
+        let expected_speed = f64::from(params.speed_mps);
+        let actual_speed = c.cycle_translation_m.z / c.period_s;
+        let max_quant_rel = 0.5 / ((m as f64) - 0.5) + 1e-6;
+        let rel_err = (actual_speed - expected_speed).abs() / expected_speed;
+        assert!(
+            rel_err <= max_quant_rel,
+            "{label}: stair speed mismatch actual={actual_speed:.4} expected={expected_speed:.4} rel_err={rel_err:.5} > quant_bound={max_quant_rel:.5} (m={m}, period={:.4})",
+            c.period_s
+        );
+        assert_pose51_valid(&c.frames[0], label);
+        assert_pose51_valid(&c.frames[m], label);
+    }
+
+    // Stairs at sample rate too low for MIN_LOOP_FRAMES returns Err instead of silently stretching speed.
+    assert!(
+        cycle_spec(
+            &CycleSpec::Stairs {
+                params: StairParams {
+                    tread_m: 0.249,
+                    speed_mps: 3.15,
+                    ..StairParams::default()
+                },
+                cycles: 1,
+            },
+            60,
+            CycleRootMode::Advancing,
+            Detail::Body,
+        )
+        .is_err()
+    );
+    assert!(
+        cycle_spec(
+            &CycleSpec::Stairs {
+                params: StairParams {
+                    speed_mps: 3.15,
+                    ..StairParams::default()
+                },
+                cycles: 1,
+            },
+            24,
+            CycleRootMode::Advancing,
+            Detail::Body,
+        )
+        .is_err()
+    );
+
+    // 2. LadderClimb: verify cycle_translation_m.length() / period_s honors slow, default, max,
+    // descending, and static (0.0 m/s) climb speeds.
+    let ladder_cases: [(&str, LadderParams, u32, u32); 9] = [
+        (
+            "Ladder static 0.0",
+            LadderParams {
+                climb_speed_mps: 0.0,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder static threshold 5e-7",
+            LadderParams {
+                climb_speed_mps: 5e-7,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder slow 0.04",
+            LadderParams {
+                climb_speed_mps: 0.04,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder slow descent -0.04",
+            LadderParams {
+                climb_speed_mps: -0.04,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder slow 0.10",
+            LadderParams {
+                climb_speed_mps: 0.10,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder default 0.60",
+            LadderParams {
+                climb_speed_mps: 0.60,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder max 1.50",
+            LadderParams {
+                climb_speed_mps: 1.50,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder max descent -1.50",
+            LadderParams {
+                climb_speed_mps: -1.50,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+        (
+            "Ladder min rung 0.20 max speed 1.50",
+            LadderParams {
+                rung_spacing_m: 0.20,
+                climb_speed_mps: 1.50,
+                ..LadderParams::default()
+            },
+            1,
+            60,
+        ),
+    ];
+
+    for (label, params, cycles, hz) in ladder_cases {
+        let c = cycle_spec(
+            &CycleSpec::LadderClimb { params, cycles },
+            hz,
+            CycleRootMode::Advancing,
+            Detail::Body,
+        )
+        .unwrap_or_else(|e| panic!("{label}: unexpected error: {e}"));
+
+        let m = c.loop_frames().len();
+        assert!(m >= 12, "{label}: expected m >= 12, got {m}");
+        if params.climb_speed_mps.abs() <= 1e-6 {
+            assert_eq!(
+                c.cycle_translation_m,
+                DVec3::ZERO,
+                "{label}: static ladder must have zero translation"
+            );
+            assert!(
+                (c.period_s - 1.5 * f64::from(cycles)).abs() < 1e-9,
+                "{label}: static ladder period must be 1.5s * cycles, got {}",
+                c.period_s
+            );
+        } else {
+            let expected_speed = f64::from(params.climb_speed_mps.abs());
+            let actual_speed = c.cycle_translation_m.length() / c.period_s;
+            let max_quant_rel = 0.5 / ((m as f64) - 0.5) + 1e-5;
+            let rel_err = (actual_speed - expected_speed).abs() / expected_speed;
+            assert!(
+                rel_err <= max_quant_rel,
+                "{label}: ladder speed mismatch actual={actual_speed:.5} expected={expected_speed:.5} rel_err={rel_err:.6} > quant_bound={max_quant_rel:.6} (m={m}, period={:.4})",
+                c.period_s
+            );
+            if params.climb_speed_mps > 0.0 {
+                assert!(
+                    c.cycle_translation_m.y > 0.0,
+                    "{label}: ascent must climb +Y"
+                );
+            } else {
+                assert!(
+                    c.cycle_translation_m.y < 0.0,
+                    "{label}: descent must descend -Y"
+                );
+            }
+        }
+        assert_pose51_valid(&c.frames[0], label);
+        assert_pose51_valid(&c.frames[m], label);
+    }
+
+    // Unrepresentably slow non-static ladder speed overflows frame budget -> Err.
+    assert!(
+        cycle_spec(
+            &CycleSpec::LadderClimb {
+                params: LadderParams {
+                    climb_speed_mps: 1e-5,
+                    ..LadderParams::default()
+                },
+                cycles: 1,
+            },
+            60,
+            CycleRootMode::Advancing,
+            Detail::Body,
+        )
+        .is_err()
+    );
+
+    // Too-low sample rate for fast min-rung ladder -> Err instead of stretching speed.
+    assert!(
+        cycle_spec(
+            &CycleSpec::LadderClimb {
+                params: LadderParams {
+                    rung_spacing_m: 0.20,
+                    climb_speed_mps: 1.50,
+                    ..LadderParams::default()
+                },
+                cycles: 1,
+            },
+            24,
+            CycleRootMode::Advancing,
+            Detail::Body,
+        )
+        .is_err()
+    );
+}
+
+fn assert_fitted_stride_cycle_ok(gait: Gait, speed_mps: f64, cycles: u32, seed: u32) {
+    let label = format!("{gait:?} {speed_mps:.2} m/s {cycles}cyc seed={seed}");
+    let c = cycle_with_detail(gait, speed_mps, cycles, seed, Detail::Body)
+        .unwrap_or_else(|e| panic!("{label}: failed to generate cycle: {e}"));
+
+    let m = c.loop_frames().len();
+    assert!(m >= 12, "{label}: loop too short ({m})");
+    assert_eq!(c.detail, Detail::Body);
+    assert!((c.period_s - (m as f64) / c.hz).abs() < 1e-12);
+    assert!(
+        c.cycle_translation_m.z > 0.0 && c.cycle_translation_m.z.is_finite(),
+        "{label}: invalid translation {:?}",
+        c.cycle_translation_m
+    );
+    assert_eq!(
+        c.frames[0].root_pos, c.frames[m].root_pos,
+        "{label}: InPlace root closure mismatch"
+    );
+    for &j in &BODY_PACKED_INDICES {
+        let dot = c.frames[0].rotations[j].dot(c.frames[m].rotations[j]);
+        assert!(
+            dot > 1.0 - 1e-9,
+            "{label} joint {j}: endpoint closure dot={dot}"
+        );
+    }
+    let mid = c.sample(0.37 * c.period_s);
+    assert_pose51_valid(&mid, &label);
+    for (j, &rot) in mid.rotations.iter().enumerate() {
+        if is_digit_index(j) {
+            assert_eq!(rot, DQuat::IDENTITY);
+        }
+    }
+}
+
+#[test]
+fn stride_cycle_fitted_stride_slow_walk_cycles_1_to_8() {
+    let seeds = [7_u32, 77_u32, 244_u32];
+
+    // Full 1..=8 cycle sweep at minimum walk speed (0.85 m/s) across multiple seeds.
+    for cycles in 1_u32..=8_u32 {
+        let seed = seeds[(cycles as usize) % seeds.len()];
+        assert_fitted_stride_cycle_ok(Gait::Walk, 0.85, cycles, seed);
+    }
+
+    // Verify slow 8-cycle walks (0.85, 1.20, 1.30 m/s) succeed across multiple seeds.
+    for speed_mps in [0.85, 1.20, 1.30] {
+        for &seed in &[7_u32, 244_u32] {
+            assert_fitted_stride_cycle_ok(Gait::Walk, speed_mps, 8, seed);
+        }
+    }
+    assert_fitted_stride_cycle_ok(Gait::Walk, 0.85, 8, 77);
+    assert_fitted_stride_cycle_ok(Gait::Walk, 1.20, 4, 77);
+}
+
+#[test]
+fn stride_cycle_fitted_stride_gaits_min_mid_max_sweep() {
+    let speeds: [(Gait, f64); 9] = [
+        (Gait::Walk, 0.85),
+        (Gait::Walk, 1.20),
+        (Gait::Walk, 1.48),
+        (Gait::Run, 1.92),
+        (Gait::Run, 2.95),
+        (Gait::Run, 4.05),
+        (Gait::Sprint, 4.10),
+        (Gait::Sprint, 5.15),
+        (Gait::Sprint, 6.20),
+    ];
+    let seeds = [7_u32, 77_u32, 244_u32];
+
+    // Cover min, middle, and max walk/run/sprint speeds across cycles 1..=8 and 3 seeds.
+    for (idx, &(gait, speed_mps)) in speeds.iter().enumerate() {
+        let mid_cycles = 2_u32 + (idx as u32 % 6);
+        assert_fitted_stride_cycle_ok(gait, speed_mps, 1, seeds[idx % seeds.len()]);
+        assert_fitted_stride_cycle_ok(gait, speed_mps, mid_cycles, seeds[(idx + 1) % seeds.len()]);
+        assert_fitted_stride_cycle_ok(gait, speed_mps, 8, seeds[(idx + 2) % seeds.len()]);
+    }
 }

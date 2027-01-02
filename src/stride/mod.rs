@@ -1,4 +1,12 @@
 //! Fitted public stride model.
+//!
+//! All `*_with_detail` entry points support [`Detail::Body`] to skip 30-joint finger articulation
+//! (leaving digit joints at `DQuat::IDENTITY`) while preserving bit-for-bit identical rotations on
+//! all 21 body joints in [`crate::digits::BODY_PACKED_INDICES`]. On walk, run, and non-sprint
+//! routes, `root_pos` is also bit-for-bit identical; on sprint segments (`power > 0`),
+//! `balance::flight` passes the FK pose to [`crate::check::support`], which includes finger mass in
+//! whole-body center-of-mass estimation, so sprint root height under [`Detail::Body`] differs from
+//! [`Detail::Full`] by `< 1 mm`.
 mod arms;
 mod balance;
 mod changes;
@@ -51,6 +59,11 @@ pub fn generate(
     generate_with_detail(gait, speed, seconds, turn, seed, Detail::Full)
 }
 
+/// Generates a fitted stride clip at explicit [`Detail`].
+///
+/// Under [`Detail::Body`], finger articulation is skipped (`DQuat::IDENTITY`) while all 21 body
+/// joints match [`Detail::Full`] bit-for-bit. Sprint `root_pos.y` differs by `< 1 mm` because
+/// `balance::flight` queries [`crate::check::support`], which reads finger center of mass.
 pub fn generate_with_detail(
     gait: Gait,
     speed: f64,
@@ -79,6 +92,11 @@ pub fn route(
     route_with_detail(levels, turns, sharpness, seed, left_lead, Detail::Full)
 }
 
+/// Generates a multi-segment speed/turn route at explicit [`Detail`].
+///
+/// Under [`Detail::Body`], finger articulation is skipped (`DQuat::IDENTITY`) while all 21 body
+/// joints match [`Detail::Full`] bit-for-bit. On sprint segments, `root_pos.y` differs by `< 1 mm`
+/// because `balance::flight` queries [`crate::check::support`], which reads finger center of mass.
 pub fn route_with_detail(
     levels: &[(f64, f64)],
     turns: &[(f64, f64)],
