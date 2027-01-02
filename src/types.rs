@@ -149,6 +149,28 @@ pub const TOPOLOGICAL_ORDER: [JointId; JointId::COUNT] = [
     JointId::RightToe,
 ];
 
+/// Kinematic evaluation detail tier for LOD-aware pose synthesis, FK, hand overlays,
+/// fitted stride generation, and VRM retargeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Detail {
+    /// Full 51-joint evaluation including all 30 three-segment finger/thumb joints
+    /// (`9..=23` left digits, `28..=42` right digits) and 3D finger-derived palm frames.
+    #[default]
+    Full,
+    /// Fast core-humanoid body evaluation: computes only the 21/22 core body joints
+    /// (`Hips..Head`, `Shoulder..Hand`, `UpperLeg..Toe`), skipping all 30 digit
+    /// kinematics, spline tables, and finger curl loops for distant LODs.
+    Body,
+}
+
+impl Detail {
+    #[inline]
+    pub const fn includes_digits(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
 /// Zero-allocation stack-allocated humanoid pose at a single instant.
 ///
 /// # Root Position Convention
@@ -190,5 +212,47 @@ impl Pose {
         } else {
             Quat::IDENTITY
         };
+    }
+
+    /// Converts a pose between Ajian left-handed space (`+X` actor right, `+Y` up, `+Z` forward)
+    /// and standard glTF / VRM 1.0 / Bevy right-handed space (`+X` actor left, `+Y` up, `+Z` forward)
+    /// via `S = diag(-1, 1, 1)` reflection (`root_pos.x -> -root_pos.x`, `(qx, -qy, -qz, qw)`).
+    ///
+    /// Unlike `mirror_pose_x`, this preserves anatomical handedness (right arm stays on the
+    /// actor's right side) while changing coordinate basis handedness. Involutive on valid unit
+    /// poses (`p.to_right_handed().to_right_handed() == p`).
+    #[inline]
+    pub fn to_right_handed(&self) -> Self {
+        let mut rotations = [Quat::IDENTITY; JointId::COUNT];
+        for (dst, &q) in rotations.iter_mut().zip(self.rotations.iter()) {
+            let cq = Quat::from_xyzw(q.x, -q.y, -q.z, q.w);
+            let len_sq = cq.length_squared();
+            *dst = if len_sq.is_finite() && len_sq > 1e-12 {
+                cq / len_sq.sqrt()
+            } else if cq.is_finite() {
+                let scale = cq.x.abs().max(cq.y.abs()).max(cq.z.abs()).max(cq.w.abs());
+                if scale > 0.0 {
+                    let s = Quat::from_xyzw(cq.x / scale, cq.y / scale, cq.z / scale, cq.w / scale);
+                    let len = s.length();
+                    if len.is_finite() && len > 1e-6 {
+                        s / len
+                    } else {
+                        Quat::IDENTITY
+                    }
+                } else {
+                    Quat::IDENTITY
+                }
+            } else {
+                Quat::IDENTITY
+            };
+        }
+        Self {
+            root_pos: if self.root_pos.is_finite() {
+                Vec3::new(-self.root_pos.x, self.root_pos.y, self.root_pos.z)
+            } else {
+                Vec3::new(0.0, DEFAULT_HIPS_Y_M, 0.0)
+            },
+            rotations,
+        }
     }
 }

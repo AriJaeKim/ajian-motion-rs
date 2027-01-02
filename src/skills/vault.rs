@@ -10,6 +10,7 @@ use core::f32::consts::PI;
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use crate::held::{DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey};
 use crate::rig::{DEFAULT_ANKLE_HEIGHT_M, orient_yzx};
 use crate::skills::kin::{
     ease, eval_hermite, mirror_pose_x, mix, sanitize_f32, set_arm_chain, set_midline_chain,
@@ -121,145 +122,218 @@ pub fn resolve_style(params: &VaultParams) -> VaultStyle {
     }
 }
 
-/// Evaluates an analytical, zero-allocation obstacle vault pose at normalized phase `u`.
-///
-/// `u = 0.0` corresponds to vault launch and `u = 1.0` to landing; extended pre/post phases
-/// in `[-0.5, 1.5]` smoothly continue along matched entry/exit velocities.
-pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
-    let style = resolve_style(params);
-    let idx = match style {
-        VaultStyle::Single => 0usize,
-        VaultStyle::Double => 1usize,
-        VaultStyle::Seat | VaultStyle::Auto => 2usize,
-    };
+impl SteadyKey<DEFAULT_KEY_WORDS> for VaultParams {
+    fn steady_key(&self) -> [u32; DEFAULT_KEY_WORDS] {
+        let mut p = KeyPacker::<DEFAULT_KEY_WORDS>::new();
+        p.push_f32(self.height_m)
+            .push_f32(self.depth_m)
+            .push_u32(match self.style {
+                VaultStyle::Auto => 0,
+                VaultStyle::Single => 1,
+                VaultStyle::Double => 2,
+                VaultStyle::Seat => 3,
+            })
+            .push_f32(self.speed_mps)
+            .push_f32(self.exit_speed_mps)
+            .push_bool(self.left)
+            .push_bool(self.exchange)
+            .push_f32(self.arm)
+            .push_f32(self.energy);
+        p.finish()
+    }
+}
 
-    let h = sanitize_f32(params.height_m, 0.866, 0.657, 1.078);
-    let b = sanitize_f32(params.depth_m, 0.162, 0.068, 0.394);
-    let v = sanitize_f32(params.speed_mps, 3.725, 2.0, 5.447);
-    let exit_v = if params.exit_speed_mps.is_finite() && params.exit_speed_mps > 0.0 {
-        sanitize_f32(params.exit_speed_mps, v, 1.946, 5.337)
-    } else {
-        v
-    };
-    let energy = sanitize_f32(params.energy, 1.0, 0.76, 1.24);
-    let arm_scale = sanitize_f32(params.arm, 1.0, 0.762, 1.26);
+/// Phase-invariant vault schedule & Hermite knot tables cached in [`Held<VaultMemo>`].
+#[derive(Debug, Clone, Copy)]
+pub struct VaultMemo {
+    style: VaultStyle,
+    idx: usize,
+    h: f32,
+    left: bool,
+    exchange: bool,
+    arm_scale: f32,
+    duration_s: f32,
+    travel_m: f32,
+    obstacle_z_m: f32,
+    apex_height_m: f32,
+    pre: f32,
+    catch: f32,
+    obs_half: f32,
+    y_knots: [(f32, f32, f32); 9],
+    z_knots: [(f32, f32, f32); 4],
+    x_knots: [(f32, f32, f32); 7],
+    r_open: f32,
+    r_close: f32,
+    hip_dip_double: f32,
+    hip_dip_single: f32,
+}
+
+impl VaultMemo {
+    /// Precomputes phase-invariant vault schedule and Hermite knot tables from `params`.
+    pub fn new(params: &VaultParams) -> Self {
+        let style = resolve_style(params);
+        let idx = match style {
+            VaultStyle::Single => 0usize,
+            VaultStyle::Double => 1usize,
+            VaultStyle::Seat | VaultStyle::Auto => 2usize,
+        };
+
+        let h = sanitize_f32(params.height_m, 0.866, 0.657, 1.078);
+        let b = sanitize_f32(params.depth_m, 0.162, 0.068, 0.394);
+        let v = sanitize_f32(params.speed_mps, 3.725, 2.0, 5.447);
+        let exit_v = if params.exit_speed_mps.is_finite() && params.exit_speed_mps > 0.0 {
+            sanitize_f32(params.exit_speed_mps, v, 1.946, 5.337)
+        } else {
+            v
+        };
+        let energy = sanitize_f32(params.energy, 1.0, 0.76, 1.24);
+        let arm_scale = sanitize_f32(params.arm, 1.0, 0.762, 1.26);
+
+        let ref_clip = [0.64_f32, 0.71, 0.70][idx];
+        let drop = h - 1.0;
+        let drive = ((v - 2.15) / 2.85).clamp(0.0, 1.0);
+        let (lo, mut hi) = [(0.585_f32, 0.722), (0.605, 0.831), (0.592, 0.815)][idx];
+        let style_dt = if idx == 0 {
+            -0.031
+        } else if idx == 2 {
+            0.055
+        } else {
+            0.02
+        };
+        let mut time =
+            0.40 * ref_clip + 0.60 * (0.74 - 0.125 * drive) + 0.242 * drop + 0.126 * (b - 0.156)
+                - 0.073 * (energy - 1.0)
+                + style_dt;
+        if params.exchange {
+            time += 0.063;
+            hi = 0.881;
+        }
+        let duration_s =
+            (time.clamp(lo, hi) * VAULT_TIMEBASE_HZ).round().max(1.0) / VAULT_TIMEBASE_HZ;
+
+        let (normal, fast) = [(0.741_f32, 0.844), (0.578, 0.663), (0.568, 0.694)][idx];
+        let mut travel_m = duration_s * (v * mix(normal, fast, drive)).clamp(1.566, 3.954);
+        let min_travel = [1.365_f32, 1.123, 1.072][idx];
+        let max_travel = [2.534_f32, 1.778, 1.858][idx];
+        travel_m = (travel_m + 0.63 * (b - 0.156)).clamp(min_travel, max_travel);
+
+        let mut divider = [0.554_f32, 0.428, 0.414][idx];
+        if params.exchange {
+            divider = 0.523;
+            let take_span = 1.746 + 1.152 * (b - 0.237) + 0.128 * ease(h, 0.821, 1.048);
+            travel_m = (travel_m * 1.021).clamp(take_span, 2.09);
+        }
+        let obstacle_z_m = divider * travel_m;
+
+        let threshold = ((h - 0.666) / 0.378).clamp(0.0, 1.0);
+        let mut apex_height_m = (h + [0.36_f32, 0.36, 0.36][idx] + 0.025 * (energy - 1.0))
+            .max([1.14_f32, 1.15, 1.08][idx]);
+        if params.exchange {
+            apex_height_m = (h + 0.36 + 0.025 * (energy - 1.0)).max(1.08);
+        }
+
+        let y0 = [0.879_f32, 0.862, 0.889][idx] + 0.017 * threshold;
+        let y1 = [0.839_f32, 0.818, 0.816][idx];
+        let peak = duration_s * [0.543_f32, 0.494, 0.503][idx];
+        let late_y = 0.707 - 0.031 * threshold;
+        let pre = -0.097 - 0.019 * threshold;
+        let catch = duration_s + 0.114 + 0.034 * threshold;
+        let v0 = (apex_height_m - y0) / peak.max(0.05) * 1.67;
+        let v1 = -((apex_height_m - y1) / (duration_s - peak).max(0.05) * 1.74).max(1.274);
+
+        let y_knots = [
+            (-0.346, 0.87, 0.0),
+            (-0.213, 0.843, -0.456),
+            (pre, 0.764 - 0.027 * threshold, 0.0),
+            (0.0, y0, v0),
+            (peak, apex_height_m, 0.0),
+            (duration_s, y1, v1),
+            (catch, late_y, 0.0),
+            (catch + 0.207, 0.833, 0.416),
+            (catch + 0.34, 0.856, 0.0),
+        ];
+
+        let half_d = 0.5 * duration_s;
+        let z_knots = [
+            (-half_d, -half_d * v, v),
+            (0.0, 0.0, v),
+            (duration_s, travel_m, exit_v),
+            (duration_s + half_d, travel_m + half_d * exit_v, exit_v),
+        ];
+
+        let take_sign = if idx == 2 { -1.0_f32 } else { 1.0_f32 };
+        let x_knots = [
+            (-0.349, 0.0, 0.0),
+            (pre, 0.024 * take_sign, 0.0),
+            (0.0, 0.022 * take_sign, 0.0),
+            (peak, -0.029, 0.0),
+            (duration_s, 0.019, 0.0),
+            (catch, 0.032, 0.0),
+            (catch + 0.273, 0.0, 0.0),
+        ];
+
+        let (r_open, r_close) = if params.exchange {
+            (0.211_f32, 0.548_f32)
+        } else {
+            [(0.237_f32, 0.649), (0.086, 0.675), (0.164, 0.642)][idx]
+        };
+
+        Self {
+            style,
+            idx,
+            h,
+            left: params.left,
+            exchange: params.exchange,
+            arm_scale,
+            duration_s,
+            travel_m,
+            obstacle_z_m,
+            apex_height_m,
+            pre,
+            catch,
+            obs_half: 0.5 * b + 0.16,
+            y_knots,
+            z_knots,
+            x_knots,
+            r_open,
+            r_close,
+            hip_dip_double: 0.103 * (1.0 - ease(h, 0.68, 0.912)),
+            hip_dip_single: 0.037 * (1.0 - ease(h, 0.68, 0.898)),
+        }
+    }
+}
+
+fn sample_vault_from_memo(memo: &VaultMemo, u: f32) -> VaultSample {
+    let idx = memo.idx;
+    let h = memo.h;
+    let duration_s = memo.duration_s;
+    let obstacle_z_m = memo.obstacle_z_m;
+    let pre = memo.pre;
+    let catch = memo.catch;
     let u_clamped = sanitize_f32(u, 0.0, -0.5, 1.5);
 
-    // Analytical clearance duration & travel scheduling based on `vault12.py::schedule`
-    // (using nominal per-style reference clip durations and 60 Hz timebase quantization).
-    let ref_clip = [0.64_f32, 0.71, 0.70][idx];
-    let drop = h - 1.0;
-    let drive = ((v - 2.15) / 2.85).clamp(0.0, 1.0);
-    let (lo, mut hi) = [(0.585_f32, 0.722), (0.605, 0.831), (0.592, 0.815)][idx];
-    let style_dt = if idx == 0 {
-        -0.031
-    } else if idx == 2 {
-        0.055
-    } else {
-        0.02
-    };
-    let mut time =
-        0.40 * ref_clip + 0.60 * (0.74 - 0.125 * drive) + 0.242 * drop + 0.126 * (b - 0.156)
-            - 0.073 * (energy - 1.0)
-            + style_dt;
-    if params.exchange {
-        time += 0.063;
-        hi = 0.881;
-    }
-    let duration_s = (time.clamp(lo, hi) * VAULT_TIMEBASE_HZ).round().max(1.0) / VAULT_TIMEBASE_HZ;
-
-    let (normal, fast) = [(0.741_f32, 0.844), (0.578, 0.663), (0.568, 0.694)][idx];
-    let mut travel_m = duration_s * (v * mix(normal, fast, drive)).clamp(1.566, 3.954);
-    let min_travel = [1.365_f32, 1.123, 1.072][idx];
-    let max_travel = [2.534_f32, 1.778, 1.858][idx];
-    travel_m = (travel_m + 0.63 * (b - 0.156)).clamp(min_travel, max_travel);
-
-    let mut divider = [0.554_f32, 0.428, 0.414][idx];
-    if params.exchange {
-        divider = 0.523;
-        let take_span = 1.746 + 1.152 * (b - 0.237) + 0.128 * ease(h, 0.821, 1.048);
-        travel_m = (travel_m * 1.021).clamp(take_span, 2.09);
-    }
-    let obstacle_z_m = divider * travel_m;
-
-    // Pelvis apex & C1 Hermite vertical trajectory based on `vault12.py::curve_root`.
-    // Apex clearance is raised above upstream `vault12.py` (`h + 0.36 m` plus `0.025 * (energy - 1)`)
-    // so hip-relative leg tuck keeps both ankles and toes above `height_m` while maintaining
-    // hip-to-ankle span >= 0.25 m and leg angular velocity <= 25 rad/s.
-    let threshold = ((h - 0.666) / 0.378).clamp(0.0, 1.0);
-    let mut apex_height_m =
-        (h + [0.36_f32, 0.36, 0.36][idx] + 0.025 * (energy - 1.0)).max([1.14_f32, 1.15, 1.08][idx]);
-    if params.exchange {
-        apex_height_m = (h + 0.36 + 0.025 * (energy - 1.0)).max(1.08);
-    }
-
     let t = u_clamped * duration_s;
-    let y0 = [0.879_f32, 0.862, 0.889][idx] + 0.017 * threshold;
-    let y1 = [0.839_f32, 0.818, 0.816][idx];
-    let peak = duration_s * [0.543_f32, 0.494, 0.503][idx];
-    let late_y = 0.707 - 0.031 * threshold;
-    let pre = -0.097 - 0.019 * threshold;
-    let catch = duration_s + 0.114 + 0.034 * threshold;
-    let v0 = (apex_height_m - y0) / peak.max(0.05) * 1.67;
-    let v1 = -((apex_height_m - y1) / (duration_s - peak).max(0.05) * 1.74).max(1.274);
-
-    let y_knots = [
-        (-0.346, 0.87, 0.0),
-        (-0.213, 0.843, -0.456),
-        (pre, 0.764 - 0.027 * threshold, 0.0),
-        (0.0, y0, v0),
-        (peak, apex_height_m, 0.0),
-        (duration_s, y1, v1),
-        (catch, late_y, 0.0),
-        (catch + 0.207, 0.833, 0.416),
-        (catch + 0.34, 0.856, 0.0),
-    ];
     let y_env =
         smoother(t, -0.306, pre - 0.017) * (1.0 - smoother(t, catch + 0.012, catch + 0.241));
-    let mut hip_y = mix(DEFAULT_HIPS_Y_M, eval_hermite(t, &y_knots), y_env);
+    let mut hip_y = mix(DEFAULT_HIPS_Y_M, eval_hermite(t, &memo.y_knots), y_env);
     if idx == 1 {
-        hip_y -= 0.103 * (1.0 - ease(h, 0.68, 0.912)) * (-((t - 0.067) / 0.156).powi(2)).exp();
+        hip_y -= memo.hip_dip_double * (-((t - 0.067) / 0.156).powi(2)).exp();
     } else if idx == 0 {
-        hip_y -= 0.037 * (1.0 - ease(h, 0.68, 0.898)) * (-((t - 0.302) / 0.139).powi(2)).exp();
+        hip_y -= memo.hip_dip_single * (-((t - 0.302) / 0.139).powi(2)).exp();
     }
-    if params.exchange {
+    if memo.exchange {
         hip_y -= 0.041 * (-((u_clamped - 0.64) / 0.19).powi(2)).exp();
     }
 
-    // C1 Hermite forward Z trajectory with exact entry velocity `v` at `u = 0` (`t = 0`)
-    // and exact exit velocity `exit_v` at `u = 1` (`t = duration_s`).
-    let half_d = 0.5 * duration_s;
-    let z_knots = [
-        (-half_d, -half_d * v, v),
-        (0.0, 0.0, v),
-        (duration_s, travel_m, exit_v),
-        (duration_s + half_d, travel_m + half_d * exit_v, exit_v),
-    ];
-    let root_z = eval_hermite(t, &z_knots);
+    let root_z = eval_hermite(t, &memo.z_knots);
 
-    let take_sign = if idx == 2 { -1.0_f32 } else { 1.0_f32 };
-    let x_knots = [
-        (-0.349, 0.0, 0.0),
-        (pre, 0.024 * take_sign, 0.0),
-        (0.0, 0.022 * take_sign, 0.0),
-        (peak, -0.029, 0.0),
-        (duration_s, 0.019, 0.0),
-        (catch, 0.032, 0.0),
-        (catch + 0.273, 0.0, 0.0),
-    ];
     let x_env = smoother(t, -0.291, pre) * (1.0 - smoother(t, catch + 0.021, catch + 0.236));
-    let hip_x = eval_hermite(t, &x_knots) * x_env;
+    let hip_x = eval_hermite(t, &memo.x_knots) * x_env;
 
-    // Hand contact windows from `vault12.py::hands`.
-    let (r_open, r_close) = if params.exchange {
-        (0.211_f32, 0.548_f32)
-    } else {
-        [(0.237_f32, 0.649), (0.086, 0.675), (0.164, 0.642)][idx]
-    };
-    let right_hand_contact = smoother(u_clamped, r_open - 0.233, r_open + 0.019)
-        * (1.0 - smoother(u_clamped, r_close - 0.029, r_close + 0.236));
+    let right_hand_contact = smoother(u_clamped, memo.r_open - 0.233, memo.r_open + 0.019)
+        * (1.0 - smoother(u_clamped, memo.r_close - 0.029, memo.r_close + 0.236));
 
-    let left_hand_contact = if params.exchange {
+    let left_hand_contact = if memo.exchange {
         smoother(u_clamped, 0.552 - 0.233, 0.552 + 0.019)
             * (1.0 - smoother(u_clamped, 0.726 - 0.029, 0.726 + 0.236))
     } else if idx == 1 {
@@ -269,12 +343,9 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
         0.0
     };
 
-    // Full-body posture: C1-smooth `sin^2(PI * u01)` clearance envelope (zero slope at u = 0, 1).
     let u01 = u_clamped.clamp(0.0, 1.0);
     let vault_env = smoother(u_clamped, -0.35, 0.05) * (1.0 - smoother(u_clamped, 0.92, 1.35));
-    // Smooth obstacle-relative Z gate holds pelvis clearance above `h + 0.26 m` while the body
-    // is still crossing deep (`depth_m = 0.394`), `exchange`, or exit-faster (`exit > entry`) vaults.
-    let obs_half = 0.5 * b + 0.16;
+    let obs_half = memo.obs_half;
     let body_dz = root_z - obstacle_z_m;
     let body_obs_dist = (body_dz * body_dz + 1.0e-3).sqrt();
     let body_over_obs =
@@ -309,11 +380,6 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
     let q_head_w = orient_yzx(0.10 * vault_env, -trunk_yaw * 0.3, -trunk_roll * 0.5);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
-    // Legs solved with IK across the entire `u ∈ [-0.5, 1.5]` window. Combining the phase tuck
-    // `obs_u_env` with an obstacle-relative Z gate `over_obs` via
-    // `tuck_env = 1 - (1 - obs_u_env) * (1 - over_obs)` ensures deep (`depth_m = 0.394`),
-    // `exchange`, and exit-faster (`exit > entry`) crossings keep both ankles and toes above
-    // `height_m` while `vault_env` guarantees `lift_m == 0` at `u = -0.5` and `u = 1.5`.
     let obs_u_env = ease(u_clamped, -0.35, 0.25) * (1.0 - ease(u_clamped, 0.75, 1.35));
     for side in [-1.0_f32, 1.0_f32] {
         let lead_phase = if side < 0.0 {
@@ -332,8 +398,6 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
         let raw_lift = (hip_y - hip_to_ankle_y) - DEFAULT_ANKLE_HEIGHT_M;
         let lift_m = vault_env * (0.5 * (raw_lift + (raw_lift * raw_lift + 0.0004).sqrt()));
 
-        // Route ankles outward & slightly aft during obstacle crossing so hip-to-ankle span
-        // stays >= 0.25 m even on tall vaults (zero knee whip) and toes clear the front lip.
         let ankle_x = hip_x + side * (0.095 + 0.10 * tuck + 0.14 * tuck_env);
         let ankle_z = raw_z - 0.16 * tuck_env;
         let pole_outward_x = 0.14 + 0.28 * tuck * if idx == 1 { 0.7 } else { 1.0 };
@@ -353,9 +417,8 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
         );
     }
 
-    // Arms: supporting hand reaches down/forward to plant on the obstacle top; free arm balances.
     for (side, contact) in [(-1.0_f32, left_hand_contact), (1.0_f32, right_hand_contact)] {
-        let reach_pitch = -mix(0.25 * clear_bell, 0.92 * arm_scale, contact) * vault_env;
+        let reach_pitch = -mix(0.25 * clear_bell, 0.92 * memo.arm_scale, contact) * vault_env;
         let reach_roll = side * mix(0.26 * clear_bell + 0.10, 0.18, contact);
         let elbow_flex = -mix(0.65 * clear_bell + 0.18, 0.24, contact) * vault_env;
         let wrist_pitch = mix(-0.08, 0.52, contact) * vault_env;
@@ -374,7 +437,7 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
         );
     }
 
-    let (final_pose, out_l, out_r) = if params.left {
+    let (final_pose, out_l, out_r) = if memo.left {
         (mirror_pose_x(&pose), right_hand_contact, left_hand_contact)
     } else {
         (pose, left_hand_contact, right_hand_contact)
@@ -382,12 +445,30 @@ pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
 
     VaultSample {
         pose: final_pose,
-        style,
+        style: memo.style,
         duration_s,
-        travel_m,
+        travel_m: memo.travel_m,
         obstacle_z_m,
         left_hand_contact: out_l,
         right_hand_contact: out_r,
-        apex_height_m,
+        apex_height_m: memo.apex_height_m,
     }
+}
+
+/// Evaluates an analytical, zero-allocation obstacle vault pose at normalized phase `u`.
+///
+/// `u = 0.0` corresponds to vault launch and `u = 1.0` to landing; extended pre/post phases
+/// in `[-0.5, 1.5]` smoothly continue along matched entry/exit velocities.
+pub fn sample_vault(params: &VaultParams, u: f32) -> VaultSample {
+    let memo = VaultMemo::new(params);
+    sample_vault_from_memo(&memo, u)
+}
+
+/// Evaluates an obstacle vault pose with zero-allocation [`Held<VaultMemo>`] memoization
+/// across steady [`VaultParams`] windows.
+///
+/// Output is bit-for-bit identical to [`sample_vault`].
+pub fn sample_vault_held(params: &VaultParams, u: f32, held: &mut Held<VaultMemo>) -> VaultSample {
+    let memo = held.get_or_compute(params, VaultMemo::new);
+    sample_vault_from_memo(memo, u)
 }

@@ -9,6 +9,7 @@ use core::f32::consts::{PI, TAU};
 use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::held::{DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey};
 use crate::rig::{RestRig, orient_yzx, safe_normalize_quat};
 use crate::types::{JointId, Pose};
 
@@ -268,43 +269,170 @@ impl GaitState {
     }
 }
 
-/// Evaluates a zero-allocation procedural humanoid gait [`Pose`] at stride phase `phase_rad`
-/// (`0..2*PI`), forward speed `speed_mps`, and yaw turn rate `turn_rad_s`.
-///
-/// Guarantees:
-/// - **Exact zero-speed rest:** returns [`Pose::default`] when `speed_mps <= 0.0` and
-///   `turn_rad_s == 0.0`.
-/// - **Exact `2*PI` periodicity** and **$C^1$ continuity** across all phases and speeds.
-/// - **Exact bilateral symmetry** when `turn_rad_s == 0.0`: advancing `phase_rad` by `PI`
-///   mirrors left/right limbs and negates midline lateral sway, yaw, and roll.
-pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_rad_s: f32) -> Pose {
-    let speed = if speed_mps.is_finite() {
-        speed_mps.clamp(0.0, params.max_speed_mps.max(0.5))
-    } else {
-        0.0
-    };
-    let turn = if turn_rad_s.is_finite() {
-        turn_rad_s.clamp(-6.0, 6.0)
-    } else {
-        0.0
-    };
+/// Steady-window key combining [`GaitParams`] with steady forward speed and turn rate
+/// for [`evaluate_gait_held`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GaitSteadyInput {
+    pub params: GaitParams,
+    pub speed_mps: f32,
+    pub turn_rad_s: f32,
+}
+
+impl SteadyKey<DEFAULT_KEY_WORDS> for GaitParams {
+    fn steady_key(&self) -> [u32; DEFAULT_KEY_WORDS] {
+        let mut p = KeyPacker::<DEFAULT_KEY_WORDS>::new();
+        p.push_f32(self.run_start_speed_mps)
+            .push_f32(self.run_full_speed_mps)
+            .push_f32(self.max_speed_mps)
+            .push_f32(self.full_walk_speed_mps)
+            .push_f32(self.stride_scale)
+            .push_f32(self.arm_swing_scale)
+            .push_f32(self.settle_omega_rad_s)
+            .push_f32(self.settle_pitch_gain)
+            .push_f32(self.settle_roll_gain)
+            .push_f32(self.settle_max_pitch_rad)
+            .push_f32(self.settle_max_roll_rad);
+        p.finish()
+    }
+}
+
+impl SteadyKey<DEFAULT_KEY_WORDS> for GaitSteadyInput {
+    fn steady_key(&self) -> [u32; DEFAULT_KEY_WORDS] {
+        let mut p = KeyPacker::<DEFAULT_KEY_WORDS>::new();
+        p.push_f32(self.params.run_start_speed_mps)
+            .push_f32(self.params.run_full_speed_mps)
+            .push_f32(self.params.max_speed_mps)
+            .push_f32(self.params.full_walk_speed_mps)
+            .push_f32(self.params.stride_scale)
+            .push_f32(self.params.arm_swing_scale)
+            .push_f32(self.params.settle_omega_rad_s)
+            .push_f32(self.params.settle_pitch_gain)
+            .push_f32(self.params.settle_roll_gain)
+            .push_f32(self.params.settle_max_pitch_rad)
+            .push_f32(self.params.settle_max_roll_rad)
+            .push_f32(self.speed_mps)
+            .push_f32(self.turn_rad_s);
+        p.finish()
+    }
+}
+
+/// Phase-invariant gait parameters cached in [`Held<GaitMemo>`] across steady-speed windows.
+#[derive(Debug, Clone, Copy)]
+pub struct GaitMemo {
+    is_rest: bool,
+    act: f32,
+    run: f32,
+    stride_scale: f32,
+    speed_gain: f32,
+    turn: f32,
+    stance: f32,
+    air: f32,
+    turn_bank: f32,
+    turn_head_yaw: f32,
+    turn_chest_yaw: f32,
+    leg_scale: f32,
+    arm_amp: f32,
+    root_y_scale: f32,
+    walk_drop_step_bias: f32,
+    run_drop_step_bias: f32,
+    run_spring_coeff: f32,
+    run_flight_coeff: f32,
+}
+
+impl GaitMemo {
+    /// Precomputes phase-invariant gait terms for `(params, speed_mps, turn_rad_s)`.
+    #[inline]
+    pub fn new(params: &GaitParams, speed_mps: f32, turn_rad_s: f32) -> Self {
+        let speed = if speed_mps.is_finite() {
+            speed_mps.clamp(0.0, params.max_speed_mps.max(0.5))
+        } else {
+            0.0
+        };
+        let turn = if turn_rad_s.is_finite() {
+            turn_rad_s.clamp(-6.0, 6.0)
+        } else {
+            0.0
+        };
+        let act = params.activity(speed);
+        let is_rest = act <= 1e-6 && turn.abs() <= 1e-6;
+        if is_rest {
+            return Self {
+                is_rest: true,
+                act: 0.0,
+                run: 0.0,
+                stride_scale: 0.0,
+                speed_gain: 0.0,
+                turn: 0.0,
+                stance: 0.604,
+                air: 0.396,
+                turn_bank: 0.0,
+                turn_head_yaw: 0.0,
+                turn_chest_yaw: 0.0,
+                leg_scale: 0.0,
+                arm_amp: 0.0,
+                root_y_scale: 0.0,
+                walk_drop_step_bias: 0.0,
+                run_drop_step_bias: 0.0,
+                run_spring_coeff: 0.0,
+                run_flight_coeff: 0.0,
+            };
+        }
+
+        let run = params.run_blend(speed);
+        let stride_scale = params.stride_scale.clamp(0.0, 2.0);
+        let arm_scale = params.arm_swing_scale.clamp(0.0, 2.0);
+        let speed_gain = act * stride_scale * (0.65 + 0.35 * (speed / 1.2).clamp(0.0, 1.8));
+        let rate = params.cadence_hz(speed);
+        let step_len = if rate > 1e-3 { speed / rate } else { 0.0 };
+
+        let stance = (0.604 - 0.073 * (speed - 3.42)).clamp(0.46, 0.72);
+        let air = (1.0 - stance).max(0.15);
+        let half_air = air / (2.0 * rate.max(1.5));
+        let turn_bank = (speed * turn * 0.055).clamp(-0.22, 0.22);
+        let turn_head_yaw = (turn * 0.14).clamp(-0.35, 0.35);
+        let turn_chest_yaw = (turn * 0.07).clamp(-0.20, 0.20);
+        let leg_scale = speed_gain.min(1.5);
+        let arm_amp = (act * arm_scale * lerp(0.75 + 0.35 * step_len, 1.0, run)).clamp(0.0, 1.8);
+
+        Self {
+            is_rest: false,
+            act,
+            run,
+            stride_scale,
+            speed_gain,
+            turn,
+            stance,
+            air,
+            turn_bank,
+            turn_head_yaw,
+            turn_chest_yaw,
+            leg_scale,
+            arm_amp,
+            root_y_scale: act * stride_scale.min(1.3),
+            walk_drop_step_bias: -0.0364 - 0.055 * (step_len - 0.635).max(0.0),
+            run_drop_step_bias: -0.055 - 0.045 * (step_len - 0.90).clamp(-0.2, 0.4),
+            run_spring_coeff: -GRAVITY_MPS2 * half_air * stance / (rate.max(1.5) * PI),
+            run_flight_coeff: 0.5 * GRAVITY_MPS2 * half_air * half_air,
+        }
+    }
+}
+
+fn evaluate_gait_from_memo(memo: &GaitMemo, phase_rad: f32) -> Pose {
+    if memo.is_rest {
+        return Pose::default();
+    }
+
     let phi = if phase_rad.is_finite() {
         phase_rad.rem_euclid(TAU)
     } else {
         0.0
     };
 
-    let act = params.activity(speed);
-    if act <= 1e-6 && turn.abs() <= 1e-6 {
-        return Pose::default();
-    }
-
-    let run = params.run_blend(speed);
-    let stride_scale = params.stride_scale.clamp(0.0, 2.0);
-    let arm_scale = params.arm_swing_scale.clamp(0.0, 2.0);
-    let speed_gain = act * stride_scale * (0.65 + 0.35 * (speed / 1.2).clamp(0.0, 1.8));
-    let rate = params.cadence_hz(speed);
-    let step_len = if rate > 1e-3 { speed / rate } else { 0.0 };
+    let act = memo.act;
+    let run = memo.run;
+    let stride_scale = memo.stride_scale;
+    let speed_gain = memo.speed_gain;
+    let turn = memo.turn;
 
     let mut pose = Pose::default();
 
@@ -320,25 +448,22 @@ pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_r
     let root_x = lerp(sway_walk, sway_run, run) * act * stride_scale;
 
     // Vertical pelvis trajectory (even harmonic / half-cycle periodic -> symmetric at phi + PI).
-    let walk_drop = -0.0364 - 0.01705 * (p2 - 0.25).cos() + 0.0008 * (p4 - 1.04).sin()
-        - 0.055 * (step_len - 0.635).max(0.0);
+    let walk_drop =
+        memo.walk_drop_step_bias - 0.01705 * (p2 - 0.25).cos() + 0.0008 * (p4 - 1.04).sin();
 
     // Ajian `coordinated_run.py` C1-matched flight parabola + support compression.
     let u_step = (phi / PI).rem_euclid(1.0);
-    let stance = (0.604 - 0.073 * (speed - 3.42)).clamp(0.46, 0.72);
-    let air = (1.0 - stance).max(0.15);
-    let half_air = air / (2.0 * rate.max(1.5));
-    let run_bounce = if u_step <= stance {
-        let s = (u_step / stance).clamp(0.0, 1.0);
+    let run_bounce = if u_step <= memo.stance {
+        let s = (u_step / memo.stance).clamp(0.0, 1.0);
         let spring = (PI * s).sin();
-        -GRAVITY_MPS2 * half_air * stance / (rate.max(1.5) * PI) * spring - 0.0083 * spring * spring
+        memo.run_spring_coeff * spring - 0.0083 * spring * spring
     } else {
-        let ua = ((u_step - stance) / air).clamp(0.0, 1.0);
+        let ua = ((u_step - memo.stance) / memo.air).clamp(0.0, 1.0);
         let k = ua - 0.5;
-        0.5 * GRAVITY_MPS2 * half_air * half_air * (1.0 - 4.0 * k * k)
+        memo.run_flight_coeff * (1.0 - 4.0 * k * k)
     };
-    let run_drop = -0.055 - 0.045 * (step_len - 0.90).clamp(-0.2, 0.4) + run_bounce;
-    let root_y = lerp(walk_drop, run_drop, run) * act * stride_scale.min(1.3);
+    let run_drop = memo.run_drop_step_bias + run_bounce;
+    let root_y = lerp(walk_drop, run_drop, run) * memo.root_y_scale;
 
     // Forward-back surge (double-frequency per stride).
     let surge_walk = -0.0032 * (p2 - 0.25).sin();
@@ -351,10 +476,9 @@ pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_r
     // -------------------------------------------------------------------------
     // 2. Pelvis & trunk counter-rotation (computed in world space, converted to local).
     // -------------------------------------------------------------------------
-    // Centripetal turn bank (roll inward into turn) and head/chest turn anticipation.
-    let turn_bank = (speed * turn * 0.055).clamp(-0.22, 0.22);
-    let turn_head_yaw = (turn * 0.14).clamp(-0.35, 0.35);
-    let turn_chest_yaw = (turn * 0.07).clamp(-0.20, 0.20);
+    let turn_bank = memo.turn_bank;
+    let turn_head_yaw = memo.turn_head_yaw;
+    let turn_chest_yaw = memo.turn_chest_yaw;
 
     let hip_pitch = lerp(
         2.47 + 0.90 * (p2 - 0.78).sin(),
@@ -418,7 +542,7 @@ pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_r
     // -------------------------------------------------------------------------
     // 3. Legs: hip swing, biomechanical knee lift, Ajian foot roll & toe rocker.
     // -------------------------------------------------------------------------
-    let leg_scale = speed_gain.min(1.5);
+    let leg_scale = memo.leg_scale;
     for &(side, upper, lower, foot, toe) in &[
         (
             -1.0_f32,
@@ -489,7 +613,7 @@ pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_r
     // -------------------------------------------------------------------------
     // 4. Arms: contralateral shoulder protraction, humerus swing, lagged elbow & wrist.
     // -------------------------------------------------------------------------
-    let arm_amp = (act * arm_scale * lerp(0.75 + 0.35 * step_len, 1.0, run)).clamp(0.0, 1.8);
+    let arm_amp = memo.arm_amp;
     for &(side, shoulder, upper, lower, hand) in &[
         (
             -1.0_f32,
@@ -553,6 +677,42 @@ pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_r
     }
 
     pose
+}
+
+/// Evaluates a zero-allocation procedural humanoid gait [`Pose`] at stride phase `phase_rad`
+/// (`0..2*PI`), forward speed `speed_mps`, and yaw turn rate `turn_rad_s`.
+///
+/// Guarantees:
+/// - **Exact zero-speed rest:** returns [`Pose::default`] when `speed_mps <= 0.0` and
+///   `turn_rad_s == 0.0`.
+/// - **Exact `2*PI` periodicity** and **$C^1$ continuity** across all phases and speeds.
+/// - **Exact bilateral symmetry** when `turn_rad_s == 0.0`: advancing `phase_rad` by `PI`
+///   mirrors left/right limbs and negates midline lateral sway, yaw, and roll.
+pub fn evaluate_gait(params: &GaitParams, phase_rad: f32, speed_mps: f32, turn_rad_s: f32) -> Pose {
+    let memo = GaitMemo::new(params, speed_mps, turn_rad_s);
+    evaluate_gait_from_memo(&memo, phase_rad)
+}
+
+/// Evaluates a procedural gait [`Pose`] with zero-allocation [`Held<GaitMemo>`] memoization
+/// across steady `(params, speed_mps, turn_rad_s)` windows.
+///
+/// Output is bit-for-bit identical to [`evaluate_gait`].
+pub fn evaluate_gait_held(
+    params: &GaitParams,
+    phase_rad: f32,
+    speed_mps: f32,
+    turn_rad_s: f32,
+    held: &mut Held<GaitMemo>,
+) -> Pose {
+    let key = GaitSteadyInput {
+        params: *params,
+        speed_mps,
+        turn_rad_s,
+    };
+    let memo = held.get_or_compute(&key, |k| {
+        GaitMemo::new(&k.params, k.speed_mps, k.turn_rad_s)
+    });
+    evaluate_gait_from_memo(memo, phase_rad)
 }
 
 /// Exact closed-form step for a critically damped (`zeta = 1`) harmonic oscillator.

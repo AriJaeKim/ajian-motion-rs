@@ -11,11 +11,22 @@ pub mod recovery;
 pub mod stairs;
 pub mod vault;
 
-pub use jump::{JumpKind, JumpParams, JumpSample, flight_duration_s, flight_z, sample_jump};
-pub use kin::{
-    align_quat, ease, frame_from_z_hint, mix, qtime_sign_continuity, sanitize_f32, sanitize_quat,
-    sanitize_unit_vec3, smoother, wrap_pi,
+pub use jump::{
+    JumpKind, JumpMemo, JumpParams, JumpSample, flight_duration_s, flight_z, sample_jump,
+    sample_jump_held,
 };
-pub use recovery::{RecoverySample, sample_crouch_move, sample_reversal};
-pub use stairs::{StairParams, StairSample, sample_stair_phase};
-pub use vault::{VaultParams, VaultSample, VaultStyle, resolve_style, sample_vault};
+pub use kin::{
+    ArmIkTarget, PALM_GRIP_OFFSET_M, align_quat, ease, frame_from_z_hint, mix,
+    palm_grip_offset_local, qtime_sign_continuity, sanitize_f32, sanitize_quat, sanitize_unit_vec3,
+    smoother, solve_arm_ik, upper_chest_world_frame, wrap_pi,
+};
+pub use recovery::{
+    CrouchMoveMemo, CrouchMoveParams, RecoverySample, ReversalMemo, ReversalParams,
+    sample_crouch_move, sample_crouch_move_held, sample_reversal, sample_reversal_held,
+};
+pub use stairs::{
+    StairMemo, StairParams, StairSample, sample_stair_phase, sample_stair_phase_held,
+};
+pub use vault::{
+    VaultMemo, VaultParams, VaultSample, VaultStyle, resolve_style, sample_vault, sample_vault_held,
+};

@@ -10,6 +10,7 @@ use core::f32::consts::{PI, TAU};
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
 
+use crate::held::{DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey};
 use crate::rig::orient_yzx;
 use crate::skills::kin::{
     ease, mix, sanitize_f32, set_arm_chain, set_midline_chain, smoother, solve_leg_ik,
@@ -74,19 +75,101 @@ pub struct StairSample {
     pub phase_wrapped: f32,
 }
 
-/// Evaluates an analytical, zero-allocation stair ascent/descent pose at cycle `phase`.
-///
-/// `phase` is periodic with period `1.0` (one left step + one right step) and C1 continuous
-/// across `phase = 0.0 == 1.0`. Planted feet (`contact == 1`) are IK-grounded to the support
-/// plane with zero floor penetration. Non-finite inputs are safely sanitized.
-pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
-    let tread = sanitize_f32(params.tread_m, 0.31, 0.249, 0.463);
-    let rise = sanitize_f32(params.rise_m, 0.176, -0.232, 0.232);
-    let speed = sanitize_f32(params.speed_mps, 1.154, 0.688, 3.15);
-    let run = sanitize_f32(params.run_blend, 0.0, 0.0, 1.0);
-    let skip = if params.skip >= 2 { 2.0_f32 } else { 1.0_f32 };
-    let assertive = sanitize_f32(params.assertive, 0.71, 0.0, 1.0);
-    let emphasis = sanitize_f32(params.emphasis, 1.0, 0.0, 1.3);
+impl SteadyKey<DEFAULT_KEY_WORDS> for StairParams {
+    fn steady_key(&self) -> [u32; DEFAULT_KEY_WORDS] {
+        let mut p = KeyPacker::<DEFAULT_KEY_WORDS>::new();
+        p.push_f32(self.tread_m)
+            .push_f32(self.rise_m)
+            .push_f32(self.speed_mps)
+            .push_f32(self.run_blend)
+            .push_u32(u32::from(self.skip))
+            .push_bool(self.left_lead)
+            .push_f32(self.assertive)
+            .push_f32(self.emphasis);
+        p.finish()
+    }
+}
+
+/// Phase-invariant stair geometry cached in [`Held<StairMemo>`] across steady parameter windows.
+#[derive(Debug, Clone, Copy)]
+pub struct StairMemo {
+    run: f32,
+    left_lead: bool,
+    lead_sign: f32,
+    emphasis: f32,
+    ascending: bool,
+    slope_ratio: f32,
+    base_lean: f32,
+    sway_amp: f32,
+    clearance: f32,
+    stride_half: f32,
+    arm_amp: f32,
+    head_pitch: f32,
+    shift_z_base: f32,
+    vertical_base: f32,
+    vertical_amp: f32,
+}
+
+impl StairMemo {
+    /// Precomputes phase-invariant stair terms from `params`.
+    #[inline]
+    pub fn new(params: &StairParams) -> Self {
+        let tread = sanitize_f32(params.tread_m, 0.31, 0.249, 0.463);
+        let rise = sanitize_f32(params.rise_m, 0.176, -0.232, 0.232);
+        let speed = sanitize_f32(params.speed_mps, 1.154, 0.688, 3.15);
+        let run = sanitize_f32(params.run_blend, 0.0, 0.0, 1.0);
+        let skip = if params.skip >= 2 { 2.0_f32 } else { 1.0_f32 };
+        let assertive = sanitize_f32(params.assertive, 0.71, 0.0, 1.0);
+        let emphasis = sanitize_f32(params.emphasis, 1.0, 0.0, 1.3);
+
+        let lead_sign = if params.left_lead { 1.0_f32 } else { -1.0_f32 };
+        let step_rise = rise * skip;
+        let abs_rise = step_rise.abs();
+        let ascending = step_rise >= 0.0;
+        let slope_ratio = (abs_rise / (tread * skip).max(0.1)).clamp(0.0, 1.2);
+        let speed_norm = ((speed - 0.688) / (3.15 - 0.688)).clamp(0.0, 1.0);
+
+        let base_lean = if ascending {
+            (0.08 + 0.36 * slope_ratio + 0.10 * run + 0.04 * assertive).clamp(0.0, 0.482)
+        } else {
+            (0.03 + 0.10 * slope_ratio + 0.08 * run).clamp(-0.047, 0.32)
+        };
+        let sway_amp = (0.022 + 0.012 * slope_ratio) * (1.0 - 0.25 * run);
+        let head_pitch = if ascending {
+            (0.10 + 0.18 * slope_ratio).clamp(-0.021, 0.421)
+        } else {
+            (0.18 + 0.22 * slope_ratio).clamp(-0.021, 0.421)
+        };
+        let clearance = (abs_rise + 0.01018 + 0.035 * run).clamp(0.0, 0.441);
+        let stride_half = (0.42 * tread * skip).clamp(0.08, 0.24);
+        let arm_amp = (0.70 + 0.35 * speed_norm + 0.20 * run) * emphasis;
+
+        Self {
+            run,
+            left_lead: params.left_lead,
+            lead_sign,
+            emphasis,
+            ascending,
+            slope_ratio,
+            base_lean,
+            sway_amp,
+            clearance,
+            stride_half,
+            arm_amp,
+            head_pitch,
+            shift_z_base: mix(0.029, 0.085, run),
+            vertical_base: -(0.045 + 0.14 * abs_rise),
+            vertical_amp: 0.016 + 0.032 * abs_rise,
+        }
+    }
+}
+
+fn sample_stair_from_memo(memo: &StairMemo, phase: f32) -> StairSample {
+    let run = memo.run;
+    let lead_sign = memo.lead_sign;
+    let emphasis = memo.emphasis;
+    let ascending = memo.ascending;
+    let slope_ratio = memo.slope_ratio;
 
     let p = if phase.is_finite() {
         phase.rem_euclid(1.0)
@@ -94,31 +177,15 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
         0.0
     };
     let phi = p * TAU;
-    let lead_sign = if params.left_lead { 1.0_f32 } else { -1.0_f32 };
 
-    let step_rise = rise * skip;
-    let abs_rise = step_rise.abs();
-    let ascending = step_rise >= 0.0;
-    let slope_ratio = (abs_rise / (tread * skip).max(0.1)).clamp(0.0, 1.2);
-    let speed_norm = ((speed - 0.688) / (3.15 - 0.688)).clamp(0.0, 1.0);
-
-    // Trunk pitch: steeper forward lean ascending (`stairs12.py::apply` forward limit [-0.047, 0.482]),
-    // slightly more upright / controlled posture descending.
-    let base_lean = if ascending {
-        (0.08 + 0.36 * slope_ratio + 0.10 * run + 0.04 * assertive).clamp(0.0, 0.482)
-    } else {
-        (0.03 + 0.10 * slope_ratio + 0.08 * run).clamp(-0.047, 0.32)
-    };
-    let trunk_pitch = base_lean + (0.025 + 0.015 * run) * (2.0 * phi - 0.35).cos() * emphasis;
+    let trunk_pitch = memo.base_lean + (0.025 + 0.015 * run) * (2.0 * phi - 0.35).cos() * emphasis;
     let hip_pitch = (trunk_pitch * 0.68 - 0.042 + 0.146 * run).clamp(-0.233, 0.341);
 
     // Midline sway, yaw, and roll (odd harmonics negate cleanly across half-cycle).
-    let sway_amp = (0.022 + 0.012 * slope_ratio) * (1.0 - 0.25 * run);
-    let sway = lead_sign * sway_amp * (phi - 0.15).sin();
-    let vertical_osc = -(0.045 + 0.14 * abs_rise)
-        + (0.016 + 0.032 * abs_rise) * (2.0 * phi - 0.40).cos()
-        - 0.012 * run;
-    let shift_z = mix(0.029, 0.085, run) + 0.018 * (2.0 * phi).sin();
+    let sway = lead_sign * memo.sway_amp * (phi - 0.15).sin();
+    let vertical_osc =
+        memo.vertical_base + memo.vertical_amp * (2.0 * phi - 0.40).cos() - 0.012 * run;
+    let shift_z = memo.shift_z_base + 0.018 * (2.0 * phi).sin();
 
     let pelvis_offset = Vec3::new(sway, vertical_osc, shift_z);
 
@@ -126,11 +193,6 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
     let hip_roll = lead_sign * (0.055 + 0.045 * slope_ratio) * (phi + 0.25).sin() * emphasis;
     let chest_yaw = lead_sign * (0.075 + 0.055 * run) * (phi - 0.28).cos() * emphasis;
     let chest_roll = -lead_sign * (0.040 + 0.025 * slope_ratio) * (phi + 0.15).sin() * emphasis;
-    let head_pitch = if ascending {
-        (0.10 + 0.18 * slope_ratio).clamp(-0.021, 0.421)
-    } else {
-        (0.18 + 0.22 * slope_ratio).clamp(-0.021, 0.421)
-    };
     let head_yaw = lead_sign * 0.035 * (phi - 0.5).cos();
 
     let mut pose = Pose {
@@ -140,7 +202,7 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
 
     let q_hips = orient_yzx(hip_pitch, hip_yaw, hip_roll);
     let q_upper_chest_w = orient_yzx(trunk_pitch, chest_yaw, chest_roll);
-    let q_head_w = orient_yzx(head_pitch, head_yaw, -chest_roll * 0.4);
+    let q_head_w = orient_yzx(memo.head_pitch, head_yaw, -chest_roll * 0.4);
     let (q_hips, q_upper_chest_w) = set_midline_chain(&mut pose, q_hips, q_upper_chest_w, q_head_w);
 
     // Per-leg IK-grounded swing and riser-clearance trajectory matching `stairs12.py::stair_foot`.
@@ -150,7 +212,7 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
     let mut right_contact = 1.0_f32;
 
     for side in [-1.0_f32, 1.0_f32] {
-        let half_offset = if (side < 0.0) == params.left_lead {
+        let half_offset = if (side < 0.0) == memo.left_lead {
             0.0_f32
         } else {
             0.5_f32
@@ -164,12 +226,9 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
             * (1.0 - ease(frac, 0.228 + 0.102 * run, 0.479 + 0.224 * run));
         let contact = (1.0 - strike).clamp(0.0, 1.0);
 
-        // Clamp clearance amplitude before multiplying by the smooth envelope so interior
-        // clamps never break C1 continuity (even at `skip = 2, rise = ±0.232`).
-        let clearance = (abs_rise + 0.01018 + 0.035 * run).clamp(0.0, 0.441);
         let sin_go = (PI * go).sin();
         let bell = sin_go * sin_go;
-        let loft = clearance * (0.45 + 0.55 * bell) * strike;
+        let loft = memo.clearance * (0.45 + 0.55 * bell) * strike;
 
         if side < 0.0 {
             left_lift = loft;
@@ -180,9 +239,8 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
         }
 
         // Periodic fore-aft foot placement so `u = 0 == 1` is C1 continuous.
-        let stride_half = (0.42 * tread * skip).clamp(0.08, 0.24);
         let ankle_x = side * (0.090 + 0.014 * strike);
-        let ankle_z = shift_z - stride_half * (u * TAU).sin();
+        let ankle_z = shift_z - memo.stride_half * (u * TAU).sin();
         let foot_pitch = if ascending {
             (-0.14 * bell + 0.18 * (1.0 - go)) * strike
         } else {
@@ -207,9 +265,9 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
     }
 
     // Contralateral arm swing with C1-smooth shin-guard lateral clearance (`stairs12.py::guard_shin`).
-    let arm_amp = (0.70 + 0.35 * speed_norm + 0.20 * run) * emphasis;
+    let arm_amp = memo.arm_amp;
     for side in [-1.0_f32, 1.0_f32] {
-        let arm_phi = if (side > 0.0) == params.left_lead {
+        let arm_phi = if (side > 0.0) == memo.left_lead {
             phi
         } else {
             (phi + PI).rem_euclid(TAU)
@@ -246,4 +304,27 @@ pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
         trunk_pitch_rad: trunk_pitch,
         phase_wrapped: p,
     }
+}
+
+/// Evaluates an analytical, zero-allocation stair ascent/descent pose at cycle `phase`.
+///
+/// `phase` is periodic with period `1.0` (one left step + one right step) and C1 continuous
+/// across `phase = 0.0 == 1.0`. Planted feet (`contact == 1`) are IK-grounded to the support
+/// plane with zero floor penetration. Non-finite inputs are safely sanitized.
+pub fn sample_stair_phase(params: &StairParams, phase: f32) -> StairSample {
+    let memo = StairMemo::new(params);
+    sample_stair_from_memo(&memo, phase)
+}
+
+/// Evaluates a stair ascent/descent pose with zero-allocation [`Held<StairMemo>`] memoization
+/// across steady [`StairParams`] windows.
+///
+/// Output is bit-for-bit identical to [`sample_stair_phase`].
+pub fn sample_stair_phase_held(
+    params: &StairParams,
+    phase: f32,
+    held: &mut Held<StairMemo>,
+) -> StairSample {
+    let memo = held.get_or_compute(params, StairMemo::new);
+    sample_stair_from_memo(memo, phase)
 }

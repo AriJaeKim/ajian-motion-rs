@@ -1,9 +1,10 @@
 //! Apply planned cues after body reconstruction on the output frame grid.
 use crate::{
+    Detail,
     JointId::*,
     compose::{EventKind, MotionEvent, Side},
     conversational_hands::{Cue, Decision, SIDES, Sample, plan},
-    digits::{Pose51, bone, palm, unit},
+    digits::{BODY_PACKED_INDICES, Pose51, bone, palm, unit},
 };
 use glam::{DMat3, DQuat as Q, DVec3 as V, EulerRot};
 
@@ -52,7 +53,7 @@ fn blend(a: Q, b: Q, w: f64) -> Q {
     }
     (a * Q::from_scaled_axis(d.to_scaled_axis() * w)).normalize()
 }
-fn apply_hand(p: &mut Pose51, world: &[Q; 51], side: Side, s: Sample) {
+fn apply_hand(p: &mut Pose51, world: &[Q; 51], side: Side, s: Sample, detail: Detail) {
     let w = palm(side);
     let sign = side.sign() as f64;
     let t = s.target;
@@ -69,6 +70,9 @@ fn apply_hand(p: &mut Pose51, world: &[Q; 51], side: Side, s: Sample) {
     q[w - 2] = world[w - 3].inverse() * u;
     q[w - 1] = u.inverse() * l;
     q[w] = blend(unit(q[w]).unwrap(), fore.inverse() * hand, s.wrist);
+    if !detail.includes_digits() {
+        return;
+    }
     for (i, c) in t.curl.into_iter().enumerate() {
         let fan = (i as f64 - 1.5) * 5. * t.spread;
         for (k, a) in [36., 76., 42.].into_iter().enumerate() {
@@ -101,25 +105,58 @@ fn apply_hand(p: &mut Pose51, world: &[Q; 51], side: Side, s: Sample) {
         );
     }
 }
-/// Returns a bit mask of touched packed joints.
+/// Returns a bit mask of touched packed joints (`Detail::Full`).
 pub fn apply(p: &mut Pose51, time: f64, plan: &[Decision]) -> Result<u64, &'static str> {
+    apply_with_detail(p, time, plan, Detail::Full)
+}
+
+/// Applies planned conversational hand cues with LOD [`Detail`] selection, returning a bit
+/// mask of touched packed joints.
+///
+/// Under [`Detail::Body`], only `UpperArm`, `LowerArm`, and `Hand` are solved (bitmask
+/// `0b111 << (palm(side) - 2)`), skipping all 15 finger/thumb joints per active hand.
+pub fn apply_with_detail(
+    p: &mut Pose51,
+    time: f64,
+    plan: &[Decision],
+    detail: Detail,
+) -> Result<u64, &'static str> {
     if !time.is_finite() {
         return Err("invalid time");
     }
-    let world = p.forward_kinematics().ok_or("invalid pose")?;
+    let world = p
+        .forward_kinematics_with_detail(detail)
+        .ok_or("invalid pose")?;
     let mut touched = 0;
+    let hand_mask: u64 = if detail.includes_digits() {
+        (1 << 18) - 1
+    } else {
+        0b111
+    };
     for d in plan {
         for side in SIDES {
             if let Some(s) = d.sample(side, time) {
-                apply_hand(p, world.rotations(), side, s);
-                touched |= ((1 << 18) - 1) << (palm(side) - 2);
+                apply_hand(p, world.rotations(), side, s, detail);
+                touched |= hand_mask << (palm(side) - 2);
             }
         }
     }
     Ok(touched)
 }
-/// Validate before committing so an excessive turn leaves the clip intact.
+
+/// Validate before committing so an excessive turn leaves the clip intact (`Detail::Full`).
 pub fn overlay(poses: &mut [Pose51], seconds: f64, plan: &[Decision]) -> Result<(), &'static str> {
+    overlay_with_detail(poses, seconds, plan, Detail::Full)
+}
+
+/// Validate before committing so an excessive turn leaves the clip intact, evaluating at
+/// the requested [`Detail`] tier.
+pub fn overlay_with_detail(
+    poses: &mut [Pose51],
+    seconds: f64,
+    plan: &[Decision],
+    detail: Detail,
+) -> Result<(), &'static str> {
     if poses.len() < 2 || !seconds.is_finite() || seconds <= 0. {
         return Err("invalid clip");
     }
@@ -128,7 +165,7 @@ pub fn overlay(poses: &mut [Pose51], seconds: f64, plan: &[Decision]) -> Result<
     let mut active = false;
     for (i, src) in poses.iter().enumerate() {
         let mut p = *src;
-        let mask = apply(&mut p, i as f64 * dt, plan)?;
+        let mask = apply_with_detail(&mut p, i as f64 * dt, plan, detail)?;
         active |= mask != 0;
         if let Some((prev, bits)) = previous {
             for (j, q) in p.rotations.iter().enumerate() {
@@ -148,12 +185,26 @@ pub fn overlay(poses: &mut [Pose51], seconds: f64, plan: &[Decision]) -> Result<
     if active {
         let mut last = [Q::IDENTITY; 51];
         for (i, p) in poses.iter_mut().enumerate() {
-            apply(p, i as f64 * dt, plan)?;
-            for (q, l) in p.rotations.iter_mut().zip(&mut last) {
-                if i > 0 && q.dot(*l) < 0. {
-                    *q = -*q;
+            apply_with_detail(p, i as f64 * dt, plan, detail)?;
+            match detail {
+                Detail::Full => {
+                    for (q, l) in p.rotations.iter_mut().zip(&mut last) {
+                        if i > 0 && q.dot(*l) < 0. {
+                            *q = -*q;
+                        }
+                        *l = *q;
+                    }
                 }
-                *l = *q;
+                Detail::Body => {
+                    for &j in &BODY_PACKED_INDICES {
+                        let q = &mut p.rotations[j];
+                        let l = &mut last[j];
+                        if i > 0 && q.dot(*l) < 0. {
+                            *q = -*q;
+                        }
+                        *l = *q;
+                    }
+                }
             }
         }
     }

@@ -1,11 +1,17 @@
 //! The public Ajian 51-joint exchange rig. Arrays use packed row order,
 //! not sparse skeleton IDs. All operations here use fixed-size storage.
 
-use crate::{JointId, Pose, compose::Side};
-use glam::{DQuat, DVec3};
+use crate::{Detail, JointId, Pose, compose::Side};
+use glam::{DQuat, DVec3, EulerRot};
 
 pub const JOINTS: usize = 51;
 pub const ROW_LEN: usize = 3 + 4 * JOINTS;
+
+/// Strictly topological packed indices of the 21 core humanoid body joints in [`Pose51`]
+/// (skipping left digits `9..=23` and right digits `28..=42`).
+pub const BODY_PACKED_INDICES: [usize; 21] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 24, 25, 26, 27, 43, 44, 45, 46, 47, 48, 49, 50,
+];
 
 /// Convert an Ajian skeleton ID (e.g. palm 9 or 35) to a packed index.
 pub const fn index(id: usize) -> Option<usize> {
@@ -215,6 +221,16 @@ impl Pose51 {
 
     /// Reject invalid roots and zero or non-finite rotations.
     pub fn forward_kinematics(&self) -> Option<World51> {
+        self.forward_kinematics_with_detail(Detail::Full)
+    }
+
+    /// Forward kinematics with LOD [`Detail`] selection.
+    ///
+    /// - [`Detail::Full`]: validates and solves all 51 joints (identical to [`Self::forward_kinematics`]).
+    /// - [`Detail::Body`]: validates and solves only the 21 [`BODY_PACKED_INDICES`] joints;
+    ///   digit world rotations stay [`DQuat::IDENTITY`] and digit world positions copy their
+    ///   parent palm (`world.positions[8]` / `world.positions[27]`).
+    pub fn forward_kinematics_with_detail(&self, detail: Detail) -> Option<World51> {
         if !self.root_pos.is_finite() {
             return None;
         }
@@ -226,13 +242,31 @@ impl Pose51 {
         // absolute neutral positions. Preserve that rounding for diagnostic ties.
         let mut neutral = [DVec3::Y * 0.91; JOINTS];
         world.rotations[0] = unit(self.rotations[0])?;
-        for i in 1..JOINTS {
-            let (parent, offset) = bone(i);
-            neutral[i] = neutral[parent] + offset;
-            let offset = neutral[i] - neutral[parent];
-            let q = world.rotations[parent];
-            world.positions[i] = world.positions[parent] + q * offset;
-            world.rotations[i] = (q * unit(self.rotations[i])?).normalize();
+        match detail {
+            Detail::Full => {
+                for i in 1..JOINTS {
+                    let (parent, offset) = bone(i);
+                    neutral[i] = neutral[parent] + offset;
+                    let offset = neutral[i] - neutral[parent];
+                    let q = world.rotations[parent];
+                    world.positions[i] = world.positions[parent] + q * offset;
+                    world.rotations[i] = (q * unit(self.rotations[i])?).normalize();
+                }
+            }
+            Detail::Body => {
+                for &i in &BODY_PACKED_INDICES[1..] {
+                    let (parent, offset) = bone(i);
+                    neutral[i] = neutral[parent] + offset;
+                    let offset = neutral[i] - neutral[parent];
+                    let q = world.rotations[parent];
+                    world.positions[i] = world.positions[parent] + q * offset;
+                    world.rotations[i] = (q * unit(self.rotations[i])?).normalize();
+                }
+                let left_palm_pos = world.positions[8];
+                world.positions[9..=23].fill(left_palm_pos);
+                let right_palm_pos = world.positions[27];
+                world.positions[28..=42].fill(right_palm_pos);
+            }
         }
         Some(world)
     }
@@ -254,15 +288,75 @@ impl World51 {
     }
 
     pub fn to_local(&self) -> Pose51 {
-        let mut pose = Pose51 {
-            root_pos: self.positions[0],
-            rotations: self.rotations,
-        };
-        for i in 1..JOINTS {
-            pose.rotations[i] =
-                (self.rotations[bone(i).0].inverse() * self.rotations[i]).normalize();
+        self.to_local_with_detail(Detail::Full)
+    }
+
+    /// Converts world transforms back to local joint rotations with LOD [`Detail`] selection.
+    ///
+    /// Under [`Detail::Body`], localizes only the 21 [`BODY_PACKED_INDICES`] joints and
+    /// sets all 30 digit slots (`9..=23`, `28..=42`) to [`DQuat::IDENTITY`].
+    pub fn to_local_with_detail(&self, detail: Detail) -> Pose51 {
+        match detail {
+            Detail::Full => {
+                let mut pose = Pose51 {
+                    root_pos: self.positions[0],
+                    rotations: self.rotations,
+                };
+                for i in 1..JOINTS {
+                    pose.rotations[i] =
+                        (self.rotations[bone(i).0].inverse() * self.rotations[i]).normalize();
+                }
+                pose
+            }
+            Detail::Body => {
+                let mut pose = Pose51 {
+                    root_pos: self.positions[0],
+                    rotations: [DQuat::IDENTITY; JOINTS],
+                };
+                pose.rotations[0] = self.rotations[0];
+                for &i in &BODY_PACKED_INDICES[1..] {
+                    pose.rotations[i] =
+                        (self.rotations[bone(i).0].inverse() * self.rotations[i]).normalize();
+                }
+                pose
+            }
         }
-        pose
+    }
+}
+
+/// Applies a zero-allocation analytical hand grip curl to the 15 finger and thumb joints
+/// of `side` (`grip_01` clamped to `[0.0, 1.0]`).
+pub fn apply_analytical_grip(pose: &mut Pose51, side: Side, grip_01: f32) {
+    let grip = if grip_01.is_finite() {
+        f64::from(grip_01.clamp(0.0, 1.0))
+    } else {
+        0.0
+    };
+    let w = palm(side);
+    let sign = f64::from(side.sign());
+    if grip <= 0.0 {
+        pose.rotations[w + 1..=w + 15].fill(DQuat::IDENTITY);
+        return;
+    }
+    const FINGER_CURL_DEG: [f64; 3] = [34.0, 72.0, 40.0];
+    for i in 0..4 {
+        for (k, &deg) in FINGER_CURL_DEG.iter().enumerate() {
+            let j = w + 1 + i * 3 + k;
+            pose.rotations[j] =
+                DQuat::from_rotation_z((-sign * deg * grip).to_radians()).normalize();
+        }
+    }
+    const THUMB_OPPOSE_DEG: [f64; 3] = [20.0, 16.0, 12.0];
+    for (k, &deg) in THUMB_OPPOSE_DEG.iter().enumerate() {
+        let j = w + 13 + k;
+        let pitch = if k == 0 {
+            (10.0 * grip).to_radians()
+        } else {
+            0.0
+        };
+        let yaw = (-sign * deg * grip).to_radians();
+        let roll = (-sign * 10.0 * grip).to_radians();
+        pose.rotations[j] = DQuat::from_euler(EulerRot::YZX, yaw, roll, pitch).normalize();
     }
 }
 
