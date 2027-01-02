@@ -140,18 +140,25 @@ impl SlopeMemo {
         let longitudinal_slope_rad = (-ground_normal.z).atan2(ground_normal.y);
         let lateral_slope_rad = ground_normal.x.atan2(ground_normal.y);
 
+        // Exact non-cancelling `(1 - n.y)` equivalent for upward unit normals:
+        // `(nx^2 + nz^2) / (1 + ny)`.
+        let ground_dev = (ground_normal.x * ground_normal.x + ground_normal.z * ground_normal.z)
+            / (1.0 + ground_normal.y);
+        let left_dev =
+            (left_normal.x * left_normal.x + left_normal.z * left_normal.z) / (1.0 + left_normal.y);
+        let right_dev = (right_normal.x * right_normal.x + right_normal.z * right_normal.z)
+            / (1.0 + right_normal.y);
+
         let is_flat = left_y.abs() <= 1e-6
             && right_y.abs() <= 1e-6
-            && (1.0 - ground_normal.y) <= 1e-7
-            && (1.0 - left_normal.y) <= 1e-7
-            && (1.0 - right_normal.y) <= 1e-7;
+            && ground_dev <= 1e-7
+            && left_dev <= 1e-7
+            && right_dev <= 1e-7;
 
-        let terrain_mag = left_y
-            .abs()
-            .max(right_y.abs())
-            .max((1.0 - ground_normal.y).sqrt())
-            .max((1.0 - left_normal.y).sqrt())
-            .max((1.0 - right_normal.y).sqrt());
+        // C∞ Euclidean norm across step heights and normal deviations avoids hard-max
+        // derivative jumps when near-flat terrain inputs exchange dominance.
+        let terrain_mag =
+            (left_y * left_y + right_y * right_y + ground_dev + left_dev + right_dev).sqrt();
         let terrain_act = smoother(terrain_mag, 0.0, 0.012);
 
         Self {

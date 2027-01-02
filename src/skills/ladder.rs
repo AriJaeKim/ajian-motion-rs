@@ -30,8 +30,9 @@ const LADDER_HIPS_Y_M: f32 = 0.87;
 /// Midpoint along the ladder axis between foot and hand rung centers (metres).
 const LADDER_MID_RUNG_Y_M: f32 = 0.835;
 
-/// Nominal vertical hand-to-foot span quantized to an exact integer multiple `k * S` (metres).
-const TARGET_HAND_FOOT_SPAN_M: f32 = 0.94;
+/// Maximum combined vertical rung span plus peak cycle hand excursion (`k * S + 1.40 * S`)
+/// that stays comfortably inside 4-limb IK reach across wide/deep/tilted ladders (metres).
+const MAX_HAND_FOOT_EXCURSION_M: f32 = 1.36;
 
 /// Phase lag applied to hands relative to feet so hands trail feet slightly while still gripping
 /// the exact same discrete rung lattice via phase-lag compensation in `r_rel`.
@@ -151,7 +152,9 @@ impl LadderMemo {
         let pitch_rad = sanitize_f32(params.pitch_rad, 0.06, -0.08, 0.42);
         let speed = sanitize_f32(params.climb_speed_mps, 0.60, -1.50, 1.50);
 
-        let hand_rung_steps = (TARGET_HAND_FOOT_SPAN_M / rung_spacing).round().max(2.0);
+        let hand_rung_steps = ((MAX_HAND_FOOT_EXCURSION_M / rung_spacing) - 1.40)
+            .floor()
+            .max(2.0);
         let span = hand_rung_steps * rung_spacing;
         let foot_rung_center = LADDER_MID_RUNG_Y_M - 0.5 * span;
         let hand_rung_center = foot_rung_center + span;
@@ -211,9 +214,11 @@ fn eval_ladder_pose_raw(memo: &LadderMemo, p: f32) -> (Pose, [f32; 4]) {
     let sigma = memo.dir_sign;
     let two_s = 2.0 * memo.rung_spacing;
 
-    // Compensate body-to-ladder Z and trunk pitch for deeper/tilted ladders so both upper
+    // Compensate body-to-ladder Z for deeper, tilted, or wider ladders so both upper
     // and lower rungs remain comfortably inside arm and leg IK reach with zero slip.
-    let z_bias = ((memo.ladder_z - 0.28) * 0.78 + memo.pitch_rad * 0.16).clamp(-0.04, 0.22);
+    let width_extra = (memo.ladder_width - 0.36).max(0.0);
+    let z_bias = ((memo.ladder_z - 0.28) * 0.85 + memo.pitch_rad * 0.17 + width_extra * 0.28)
+        .clamp(-0.05, 0.30);
 
     // Pelvis sway and fore-aft breathing synchronized to the 2-rung cycle.
     let x_hips = memo.lead_sign * 0.022 * phi.sin() * sway_a;

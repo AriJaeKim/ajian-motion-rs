@@ -868,25 +868,33 @@ impl SeatingState {
         };
     }
 
+    #[inline]
+    fn has_active_blend(&self) -> bool {
+        self.blend_duration_s > 1e-6 && self.blend_elapsed_s < self.blend_duration_s - 1e-6
+    }
+
     /// Initiates standing up from seated idle (smoothly damping active breath/sway) or
     /// smoothly inertializing an in-progress `SitDown` reversal.
     pub fn begin_stand(&mut self) {
         let old_phase = self.phase;
+        let stand_dur = sanitize_f32(self.stand_duration_s, 1.00, 0.25, 6.0);
         self.phase = match old_phase {
             SeatingPhase::SitDown { u } => {
                 let u_clamped = sanitize_f32(u, 0.0, 0.0, 1.0);
-                let next_phase = SeatingPhase::StandUp {
-                    u: map_reversal_progress(u_clamped),
-                };
-                if u_clamped > 1e-4 && u_clamped < 1.0 - 1e-4 {
-                    self.start_crossfade(old_phase, next_phase, REVERSAL_BLEND_DURATION_S);
+                let next_u = map_reversal_progress(u_clamped);
+                let next_phase = SeatingPhase::StandUp { u: next_u };
+                let remaining_s = (1.0 - next_u).max(0.0) * stand_dur;
+                let blend_dur = REVERSAL_BLEND_DURATION_S.min(remaining_s);
+                if u_clamped > 1e-4 && u_clamped < 1.0 - 1e-4 && blend_dur > 1e-6 {
+                    self.start_crossfade(old_phase, next_phase, blend_dur);
                 }
                 next_phase
             }
             SeatingPhase::SeatedIdle { t_s } => {
                 let next_phase = SeatingPhase::StandUp { u: 0.0 };
-                if t_s.is_finite() && t_s > 1e-6 {
-                    self.start_crossfade(old_phase, next_phase, BREATH_HANDOFF_BLEND_DURATION_S);
+                let blend_dur = BREATH_HANDOFF_BLEND_DURATION_S.min(stand_dur);
+                if t_s.is_finite() && t_s > 1e-6 && blend_dur > 1e-6 {
+                    self.start_crossfade(old_phase, next_phase, blend_dur);
                 }
                 next_phase
             }
@@ -896,10 +904,12 @@ impl SeatingState {
         };
     }
 
-    /// Returns `true` when the character has finished standing back up (`StandUp { u >= 1.0 }`).
+    /// Returns `true` when the character has finished standing back up (`StandUp { u >= 1.0 }`)
+    /// and any active reversal/breath inertialization blend offset has decayed to zero.
     #[inline]
     pub fn is_standing_complete(&self) -> bool {
         matches!(self.phase, SeatingPhase::StandUp { u } if u.is_finite() && u >= 1.0 - 1e-6)
+            && !self.has_active_blend()
     }
 
     /// Advances the seating state machine by `dt_s` seconds and evaluates the pose using `held`.
@@ -962,7 +972,7 @@ impl SeatingState {
 
         let target = sample_seating_held(params, self.phase, held);
         let out = if self.blend_duration_s > 0.0 {
-            if self.blend_elapsed_s >= self.blend_duration_s {
+            if self.blend_elapsed_s >= self.blend_duration_s - 1e-6 {
                 self.blend_offset = None;
                 self.pending_from_sample = None;
                 self.pending_from_phase = None;

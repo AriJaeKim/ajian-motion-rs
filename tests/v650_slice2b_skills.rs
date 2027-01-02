@@ -1540,3 +1540,345 @@ fn terrain_c1_flat_boundary_near_zero_continuity() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// R2 Blind-Review Regression Tests (P2 Fixes)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ladder_r2_spacing_036_0375_and_wide_054_stance_slip_and_shared_rungs() {
+    let rig = RestRig::default();
+
+    let mut cases = Vec::new();
+    for &spacing in &[0.36_f32, 0.37, 0.375] {
+        for &pitch in &[-0.08_f32, 0.06, 0.20, 0.42] {
+            cases.push(LadderParams {
+                rung_spacing_m: spacing,
+                pitch_rad: pitch,
+                climb_speed_mps: 0.60,
+                ..LadderParams::default()
+            });
+        }
+    }
+    for &spacing in &[0.30_f32, 0.35, 0.36, 0.37, 0.375, 0.40, 0.42] {
+        cases.push(LadderParams {
+            rung_spacing_m: spacing,
+            ladder_width_m: 0.54,
+            ladder_z_m: 0.44,
+            pitch_rad: 0.42,
+            climb_speed_mps: 0.60,
+            ..LadderParams::default()
+        });
+    }
+
+    for p in cases {
+        let (sin_p, cos_p) = p.pitch_rad.sin_cos();
+        let e_lad = Vec3::new(0.0, cos_p, sin_p);
+
+        let mut lf_anchor: Option<Vec3> = None;
+        let mut rf_anchor: Option<Vec3> = None;
+        let mut lh_anchor: Option<Vec3> = None;
+        let mut rh_anchor: Option<Vec3> = None;
+        let mut reference_rung: Option<f32> = None;
+
+        for i in 0..100 {
+            let phase = i as f32 / 100.0;
+            let s = sample_ladder_climb(&p, phase);
+            assert_pose_valid(&s.pose, "ladder_r2");
+            let (wp, _) = forward_kinematics(&rig, &s.pose);
+
+            let lf_pos = wp[JointId::LeftFoot as usize] + s.cycle_displacement_m;
+            let rf_pos = wp[JointId::RightFoot as usize] + s.cycle_displacement_m;
+            let lh_pos = fk_palm_world(&s.pose, Side::Left) + s.cycle_displacement_m;
+            let rh_pos = fk_palm_world(&s.pose, Side::Right) + s.cycle_displacement_m;
+
+            // Verify all 4 limbs share the exact same discrete rung lattice.
+            for (name, contact, world_pos) in [
+                ("LF", s.left_foot_contact, lf_pos),
+                ("RF", s.right_foot_contact, rf_pos),
+                ("LH", s.left_hand_contact, lh_pos),
+                ("RH", s.right_hand_contact, rh_pos),
+            ] {
+                if contact > 0.99 {
+                    let r = world_pos.dot(e_lad);
+                    if let Some(r0) = reference_rung {
+                        let delta_rungs = (r - r0) / p.rung_spacing_m;
+                        let rung_err_m =
+                            (delta_rungs - delta_rungs.round()).abs() * p.rung_spacing_m;
+                        assert!(
+                            rung_err_m <= 0.003,
+                            "R2 ladder limb {name} off shared rung by {rung_err_m:.5} m (S={}, w={}, z={}, pitch={}, phase={phase:.3})",
+                            p.rung_spacing_m,
+                            p.ladder_width_m,
+                            p.ladder_z_m,
+                            p.pitch_rad
+                        );
+                    } else {
+                        reference_rung = Some(r);
+                    }
+                }
+            }
+
+            // Contiguous stance intervals (no wrap crossing) must stay <= 2 mm slip.
+            if phase <= 0.54 && s.left_foot_contact > 0.99 {
+                if let Some(a) = lf_anchor {
+                    let slip = (lf_pos - a).length();
+                    assert!(
+                        slip <= 0.002,
+                        "R2 LF slip {slip:.5} m > 0.002 (S={}, w={}, z={}, pitch={}, phase={phase})",
+                        p.rung_spacing_m,
+                        p.ladder_width_m,
+                        p.ladder_z_m,
+                        p.pitch_rad
+                    );
+                } else {
+                    lf_anchor = Some(lf_pos);
+                }
+            }
+            if phase >= 0.50 && s.right_foot_contact > 0.99 {
+                if let Some(a) = rf_anchor {
+                    let slip = (rf_pos - a).length();
+                    assert!(
+                        slip <= 0.002,
+                        "R2 RF slip {slip:.5} m > 0.002 (S={}, w={}, z={}, pitch={}, phase={phase})",
+                        p.rung_spacing_m,
+                        p.ladder_width_m,
+                        p.ladder_z_m,
+                        p.pitch_rad
+                    );
+                } else {
+                    rf_anchor = Some(rf_pos);
+                }
+            }
+            if phase <= 0.50 && s.right_hand_contact > 0.99 {
+                if let Some(a) = rh_anchor {
+                    let slip = (rh_pos - a).length();
+                    assert!(
+                        slip <= 0.002,
+                        "R2 RH slip {slip:.5} m > 0.002 (S={}, w={}, z={}, pitch={}, phase={phase})",
+                        p.rung_spacing_m,
+                        p.ladder_width_m,
+                        p.ladder_z_m,
+                        p.pitch_rad
+                    );
+                } else {
+                    rh_anchor = Some(rh_pos);
+                }
+            }
+            if (0.46..=0.96).contains(&phase) && s.left_hand_contact > 0.99 {
+                if let Some(a) = lh_anchor {
+                    let slip = (lh_pos - a).length();
+                    assert!(
+                        slip <= 0.002,
+                        "R2 LH slip {slip:.5} m > 0.002 (S={}, w={}, z={}, pitch={}, phase={phase})",
+                        p.rung_spacing_m,
+                        p.ladder_width_m,
+                        p.ladder_z_m,
+                        p.pitch_rad
+                    );
+                } else {
+                    lh_anchor = Some(lh_pos);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn door_open_r2_pull_short_arcs_and_far_handles_full_contact_accuracy() {
+    let rig = RestRig::default();
+
+    for &swing_arc in &[0.05_f32, 0.10, 0.15, 0.22, 0.42] {
+        for &z in &[0.22_f32, 0.56, 0.65, 0.75] {
+            let p = DoorOpenParams {
+                hand: Side::Right,
+                handle_offset_m: ReachOffset::from_ground(0.16, 1.00, z),
+                action: DoorAction::Pull,
+                swing_arc_m: swing_arc,
+                latch_twist_rad: 0.48,
+            };
+
+            let (wp0, _) = forward_kinematics(&rig, &sample_door_open(&p, 0.0).pose);
+            let ref_lf = (
+                wp0[JointId::LeftFoot as usize].x,
+                wp0[JointId::LeftFoot as usize].z,
+            );
+            let ref_rf = (
+                wp0[JointId::RightFoot as usize].x,
+                wp0[JointId::RightFoot as usize].z,
+            );
+
+            // Check across the entire full-contact window including u = 0.70.
+            for &u in &[0.33_f32, 0.40, 0.50, 0.60, 0.68, 0.70] {
+                let s = sample_door_open(&p, u);
+                assert_pose_valid(&s.pose, "door_pull_r2");
+                assert!(
+                    s.hand_contact > 0.99,
+                    "expected full contact at u={u} (arc={swing_arc}, z={z}), got {}",
+                    s.hand_contact
+                );
+
+                let err_fk = (fk_palm_world(&s.pose, Side::Right) - s.handle_target_pos).length();
+                let err_rep = (s.hand_world_pos - s.handle_target_pos).length();
+                assert!(
+                    err_fk < 0.025 && err_rep < 0.025,
+                    "R2 Pull palm error >= 25 mm (arc={swing_arc}, z={z}, u={u}): fk={err_fk:.4} rep={err_rep:.4} target={:?}",
+                    s.handle_target_pos
+                );
+
+                let (wp, _) = forward_kinematics(&rig, &s.pose);
+                let lf_drift = ((wp[JointId::LeftFoot as usize].x - ref_lf.0).powi(2)
+                    + (wp[JointId::LeftFoot as usize].z - ref_lf.1).powi(2))
+                .sqrt();
+                let rf_drift = ((wp[JointId::RightFoot as usize].x - ref_rf.0).powi(2)
+                    + (wp[JointId::RightFoot as usize].z - ref_rf.1).powi(2))
+                .sqrt();
+                assert!(
+                    lf_drift <= 1e-4 && rf_drift <= 1e-4,
+                    "R2 Pull ankle drift (arc={swing_arc}, z={z}, u={u}): L={lf_drift:.5} R={rf_drift:.5}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn seating_r2_is_standing_complete_waits_for_zero_blend_offset() {
+    let p = SeatingParams::default();
+    let gait_pose = evaluate_gait(&GaitParams::default(), 0.7, 1.3, 0.05);
+    let mut held: Held<SeatingMemo> = Held::new();
+    let dt = 1.0 / 60.0;
+    let fast_stand_dur = 0.25_f32;
+
+    // Measure baseline single-frame velocity of un-reversed StandUp at stand_duration_s = 0.25 s.
+    let mut max_normal_dp = 0.0_f32;
+    let mut max_normal_da = 0.0_f32;
+    let du_fast = dt / fast_stand_dur;
+    for i in 0..20 {
+        let u0 = (i as f32 * du_fast).min(1.0);
+        let u1 = ((i + 1) as f32 * du_fast).min(1.0);
+        let (dp, da) = max_pose_delta(&sample_stand_up(&p, u0).pose, &sample_stand_up(&p, u1).pose);
+        max_normal_dp = max_normal_dp.max(dp);
+        max_normal_da = max_normal_da.max(da);
+    }
+
+    // Fast stand_duration_s = 0.25 s, reversing SitDown at u = 0.5.
+    let mut state = SeatingState::new(1.0, fast_stand_dur);
+    let mut prev = state.step(&p, 0.0, &mut held);
+    for _ in 0..30 {
+        prev = state.step(&p, dt, &mut held);
+    }
+    state.begin_stand();
+    assert!(!state.is_standing_complete());
+
+    // Exact zero-pop at dt = 0.0 right after reversal.
+    let at_rev = state.step(&p, 0.0, &mut held);
+    let (dp0, da0) = max_pose_delta(&prev.pose, &at_rev.pose);
+    assert!(
+        dp0 <= 1e-5 && da0 <= 1e-5,
+        "R2 fast reversal instant pop: dp={dp0:.6} m da={da0:.6} rad"
+    );
+
+    let mut completed_sample = None;
+    for frame in 0..60 {
+        let curr = state.step(&p, dt, &mut held);
+        assert_pose_valid(&curr.pose, "seating_r2_fast_rev");
+
+        // Smooth frame-to-frame transition bounded by normal fast-stand velocity.
+        let (dp, da) = max_pose_delta(&prev.pose, &curr.pose);
+        assert!(
+            dp <= max_normal_dp + 0.005 && da <= max_normal_da + 0.05,
+            "R2 fast reversal frame={frame} pop: dp={dp:.4} m (limit {:.4}) da={da:.4} rad (limit {:.4})",
+            max_normal_dp + 0.005,
+            max_normal_da + 0.05
+        );
+
+        if state.is_standing_complete() {
+            completed_sample = Some(curr);
+            // When `is_standing_complete()` flips true, blend offset must already be zero
+            // so output matches exact `sample_stand_up(&p, 1.0)` with zero gait-handoff pop.
+            let exact_end = sample_stand_up(&p, 1.0);
+            let (end_dp, end_da) = max_pose_delta(&curr.pose, &exact_end.pose);
+            assert!(
+                end_dp <= 1e-6 && end_da <= 1e-6,
+                "R2 is_standing_complete() flipped true with active blend offset: dp={end_dp:.6} m da={end_da:.6} rad"
+            );
+            assert!(
+                curr.gait_blend_weight <= 1e-6,
+                "R2 gait_blend_weight should be 0.0 on completion, got {}",
+                curr.gait_blend_weight
+            );
+
+            // Handoff to gait must be exact zero-pop identity.
+            let handed_off = blend_seating_with_gait(&gait_pose, &curr);
+            let (g_dp, g_da) = max_pose_delta(&handed_off, &gait_pose);
+            assert!(
+                g_dp <= 1e-6 && g_da <= 1e-6,
+                "R2 gait handoff pop on completion: dp={g_dp:.6} da={g_da:.6}"
+            );
+            break;
+        }
+        prev = curr;
+    }
+    assert!(
+        completed_sample.is_some(),
+        "R2 fast stand reversal should complete cleanly within 1 s"
+    );
+
+    // Also verify: if `stand_duration_s` is shortened after `begin_stand()` so `u` reaches 1.0
+    // before an already-started crossfade finishes, `is_standing_complete()` stays false until
+    // the blend offset decays completely to zero.
+    let mut state2 = SeatingState::new(1.0, 1.0);
+    state2.phase = SeatingPhase::SitDown { u: 0.5 };
+    let _ = state2.step(&p, 0.0, &mut held);
+    state2.begin_stand(); // starts a 0.25 s blend
+    state2.stand_duration_s = 0.25; // shorten so u reaches 1.0 in 0.115 s (< 0.25 s)
+    let mid = state2.step(&p, 0.15, &mut held);
+    assert!(
+        matches!(state2.phase, SeatingPhase::StandUp { u } if u >= 1.0 - 1e-6),
+        "expected u == 1.0 after 0.15 s"
+    );
+    assert!(
+        !state2.is_standing_complete(),
+        "is_standing_complete() must stay false while crossfade blend is still active"
+    );
+    let _ = mid;
+    let done = state2.step(&p, 0.15, &mut held);
+    assert!(state2.is_standing_complete());
+    let (done_dp, done_da) = max_pose_delta(&done.pose, &sample_stand_up(&p, 1.0).pose);
+    assert!(
+        done_dp <= 1e-6 && done_da <= 1e-6,
+        "blend must be exactly zero once is_standing_complete() flips true"
+    );
+}
+
+#[test]
+fn terrain_r2_near_flat_step_exchange_derivative_continuity() {
+    let rest = Pose::default();
+    let gait = evaluate_gait(&GaitParams::default(), 0.4, 1.35, 0.0);
+    let eps = 2e-5_f32;
+
+    for (label, base) in [("rest", &rest), ("gait", &gait)] {
+        // Hold right_ground_y_m at 0.006 m and sweep left_ground_y_m across [0.002, 0.010] m
+        // (through the 0.006 m dominance exchange point), verifying smooth finite-difference
+        // derivatives with no hard-max slope jump.
+        for i in 0..=16 {
+            let left_y = 0.002 + (i as f32) * 0.0005;
+            assert_c1_continuous(
+                |ly| {
+                    let p = SlopeAdaptParams {
+                        left_ground_y_m: ly,
+                        right_ground_y_m: 0.006,
+                        ..SlopeAdaptParams::default()
+                    };
+                    adapt_pose_to_terrain(base, &p).pose
+                },
+                left_y,
+                eps,
+                0.05,
+                0.30,
+                &format!("terrain_r2_exchange_{label}_ly={left_y:.4}"),
+            );
+        }
+    }
+}

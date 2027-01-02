@@ -244,12 +244,20 @@ fn eval_door_open_from_memo(memo: &DoorMemo, u_raw: f32) -> DoorSample {
     let to_handle = live_handle - memo.sh_rest;
     let reach_dist = (to_handle.length_squared() + 1e-6).sqrt();
     let stretch = smooth_max(reach_dist - 0.30, 0.0, 0.03);
+    let reach_deficit = smooth_max(reach_dist - 0.43, 0.0, 0.03);
+    // Remaining arm reach slack for pelvis/trunk pull retreat: 1.0 when handle is comfortably
+    // close (<= 0.36 m from rest shoulder), smoothly fading to 0.0 for far handles (>= 0.50 m).
+    let retreat_slack = 1.0 - smoother(reach_dist, 0.36, 0.50);
+    let pull_arc_retreat = 0.38 * memo.swing_arc * swing * retreat_slack;
 
-    // Weight transfer: Pull leans forward to latch distant handles at swing=0 then shifts pelvis
-    // aft (-Z) as the leaf swings inward; Push drives pelvis forward (+Z) smoothly along the
-    // full hinge arc (including wide 0.42 m pushes) without hard clamp kinks.
+    // Weight transfer: Pull leans forward to latch distant handles and scales pelvis retreat
+    // by both actual `swing_arc` and remaining arm reach slack so the palm stays locked on
+    // the handle across short arcs (`0.05 m`) and far handles (`z = 0.75 m`); Push drives
+    // pelvis forward (+Z) smoothly along the full hinge arc (including wide 0.42 m pushes)
+    // without hard clamp kinks.
     let pelvis_z_pull_push = if dir < 0.0 {
-        (-0.095 * swing + 0.36 * stretch * (1.0 - 0.65 * swing)) * env
+        (-pull_arc_retreat + 0.52 * reach_deficit + 0.14 * stretch * (1.0 - swing * retreat_slack))
+            * env
     } else {
         (0.08 * swing + 0.46 * stretch) * env
     };
@@ -261,9 +269,14 @@ fn eval_door_open_from_memo(memo: &DoorMemo, u_raw: f32) -> DoorSample {
         - (0.036 + 0.14 * smooth_max(0.85 - live_handle.y, 0.0, 0.04) + 0.75 * pelvis_z * pelvis_z)
             * env;
 
+    let swing_pitch_term = if dir < 0.0 {
+        -0.14 * (memo.swing_arc / 0.22).min(1.0) * swing * retreat_slack
+    } else {
+        0.14 * swing
+    };
     let raw_pitch = smooth_max(
         smooth_min(
-            0.95 * stretch + 0.25 * (1.05 - live_handle.y) + dir * 0.14 * swing,
+            0.95 * stretch + 0.25 * (1.05 - live_handle.y) + swing_pitch_term,
             0.88,
             0.06,
         ),
