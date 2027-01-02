@@ -15,7 +15,7 @@ use glam::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::held::{DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey};
-use crate::rig::{RestRig, orient_yzx};
+use crate::rig::{DEFAULT_ANKLE_HEIGHT_M, RestRig, orient_yzx};
 use crate::skills::kin::{
     ArmIkTarget, mix, qtime_sign_continuity, sanitize_f32, sanitize_quat, set_midline_chain,
     smooth_min, smoother, solve_arm_ik, solve_leg_ik, upper_chest_world_frame,
@@ -53,9 +53,11 @@ pub struct SeatingParams {
     /// Ground elevation under the feet in metres (default: `0.0`, clamped `[-4.0, 4.0]`).
     pub floor_y_m: f32,
     /// Seated hip Z anchor relative to standing entry origin (`< 0` shifts backward onto seat;
-    /// default: `-0.22`, clamped `[-0.42, 0.05]`).
+    /// default: `-0.22`, clamped `[-0.36, 0.05]`).
     pub seat_back_z_m: f32,
-    /// Seated ankle Z plant target relative to standing origin (default: `0.04`, clamped `[-0.25, 0.38]`).
+    /// Seated ankle Z plant target relative to standing origin (default: `0.04`, clamped
+    /// `[-0.22, 0.28]` and further bounded against `seat_back_z_m` within the seated leg-reach
+    /// envelope so ankles remain grounded without hyperextension).
     pub foot_plant_z_m: f32,
     /// Half-width `|x|` of planted ankles in metres (default: `0.105`, clamped `[0.065, 0.24]`).
     pub stance_width_m: f32,
@@ -174,8 +176,8 @@ impl SeatingMemo {
     pub fn new(params: &SeatingParams) -> Self {
         let seat_height = sanitize_f32(params.seat_height_m, 0.46, 0.24, 0.78);
         let floor_y = sanitize_f32(params.floor_y_m, 0.0, -4.0, 4.0);
-        let seat_back_z = sanitize_f32(params.seat_back_z_m, -0.22, -0.42, 0.05);
-        let foot_plant_z = sanitize_f32(params.foot_plant_z_m, 0.04, -0.25, 0.38);
+        let seat_back_z = sanitize_f32(params.seat_back_z_m, -0.22, -0.36, 0.05);
+        let raw_foot_plant_z = sanitize_f32(params.foot_plant_z_m, 0.04, -0.22, 0.28);
         let stance_width = sanitize_f32(params.stance_width_m, 0.105, 0.065, 0.24);
         let torso_lean = sanitize_f32(params.torso_lean_rad, 0.04, -0.38, 0.55);
         let breath_rate_hz = sanitize_f32(params.breath_rate_hz, 0.23, 0.0, 0.80);
@@ -198,6 +200,15 @@ impl SeatingMemo {
             y_stand - 0.045,
             0.015,
         );
+        // Clamp `foot_plant_z` inside the physically reachable seated hip-to-ankle span so
+        // extreme `seat_back_z` + `foot_plant_z` + tall `seat_height` combinations never pull
+        // feet off their planted target.
+        let dy_seated = (y_seat - (floor_y + DEFAULT_ANKLE_HEIGHT_M)).max(0.0);
+        let dx_seated = (stance_width - 0.078).abs();
+        let max_dz = (0.815_f32 * 0.815_f32 - dy_seated * dy_seated - dx_seated * dx_seated)
+            .max(0.04 * 0.04)
+            .sqrt();
+        let foot_plant_z = raw_foot_plant_z.clamp(seat_back_z - max_dz, seat_back_z + max_dz);
         let drop_norm = ((y_stand - y_seat) / 0.42).clamp(0.05, 1.35);
         let peak_bow_sit = (0.30 + 0.26 * drop_norm) * emphasis;
         let peak_bow_stand = 1.18 * peak_bow_sit;
@@ -680,12 +691,110 @@ pub fn blend_seating_with_gait(gait_pose: &Pose, seating: &SeatingSample) -> Pos
     out
 }
 
-/// Stateful zero-allocation seating controller driving `SitDown -> SeatedIdle -> StandUp`.
+/// Crossfade duration (seconds) when reversing mid-`SitDown`/`StandUp` transition.
+const REVERSAL_BLEND_DURATION_S: f32 = 0.25;
+
+/// Crossfade duration (seconds) when damping `SeatedIdle` breath/sway into `StandUp`.
+const BREATH_HANDOFF_BLEND_DURATION_S: f32 = 0.20;
+
+/// Maps normalized progress `u` between `SitDown` (`descent` on `[0.16, 0.84]`) and `StandUp`
+/// (`rise` on `[0.20, 0.88]`) so pelvis height matches across mid-transition reversals while
+/// preserving exact endpoint mapping (`0.0 <-> 1.0`).
+#[inline]
+fn map_reversal_progress(u: f32) -> f32 {
+    let u_clamped = sanitize_f32(u, 0.0, 0.0, 1.0);
+    let interior = smoother(u_clamped, 0.0, 0.16) * (1.0 - smoother(u_clamped, 0.84, 1.0));
+    ((1.0 - u_clamped) + 0.04 * interior).clamp(0.0, 1.0)
+}
+
+/// Zero-allocation inertialization offset capturing the exact pose difference `from - target_0`
+/// at a transition boundary, decayed smoothly to identity/zero over `blend_duration_s`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SeatingBlendOffset {
+    pos_delta: Vec3,
+    rot_deltas: [Quat; JointId::COUNT],
+    seat_contact_delta: f32,
+    left_foot_contact_delta: f32,
+    right_foot_contact_delta: f32,
+    gait_blend_delta: f32,
+    hip_height_delta: f32,
+    trunk_pitch_delta: f32,
+}
+
+impl SeatingBlendOffset {
+    #[inline]
+    fn from_samples(from: &SeatingSample, target_0: &SeatingSample) -> Self {
+        let mut rot_deltas = [Quat::IDENTITY; JointId::COUNT];
+        for (i, slot) in rot_deltas.iter_mut().enumerate() {
+            let qt = sanitize_quat(target_0.pose.rotations[i]);
+            let qf = qtime_sign_continuity(qt, from.pose.rotations[i]);
+            let dq = sanitize_quat(qt.conjugate() * qf);
+            *slot = qtime_sign_continuity(Quat::IDENTITY, dq);
+        }
+        Self {
+            pos_delta: from.pose.root_pos - target_0.pose.root_pos,
+            rot_deltas,
+            seat_contact_delta: from.seat_contact - target_0.seat_contact,
+            left_foot_contact_delta: from.left_foot_contact - target_0.left_foot_contact,
+            right_foot_contact_delta: from.right_foot_contact - target_0.right_foot_contact,
+            gait_blend_delta: from.gait_blend_weight - target_0.gait_blend_weight,
+            hip_height_delta: from.hip_height_m - target_0.hip_height_m,
+            trunk_pitch_delta: from.trunk_pitch_rad - target_0.trunk_pitch_rad,
+        }
+    }
+
+    #[inline]
+    fn apply(&self, target: &SeatingSample, decay: f32) -> SeatingSample {
+        let d = sanitize_f32(decay, 0.0, 0.0, 1.0);
+        if d <= 0.0 {
+            return *target;
+        }
+        let mut pose = Pose {
+            root_pos: target.pose.root_pos + self.pos_delta * d,
+            rotations: [Quat::IDENTITY; JointId::COUNT],
+        };
+        for i in 0..JointId::COUNT {
+            let dq = slerp_shortest(Quat::IDENTITY, self.rot_deltas[i], d);
+            pose.rotations[i] = sanitize_quat(sanitize_quat(target.pose.rotations[i]) * dq);
+        }
+        SeatingSample {
+            pose,
+            seat_contact: (target.seat_contact + self.seat_contact_delta * d).clamp(0.0, 1.0),
+            left_foot_contact: (target.left_foot_contact + self.left_foot_contact_delta * d)
+                .clamp(0.0, 1.0),
+            right_foot_contact: (target.right_foot_contact + self.right_foot_contact_delta * d)
+                .clamp(0.0, 1.0),
+            gait_blend_weight: (target.gait_blend_weight + self.gait_blend_delta * d)
+                .clamp(0.0, 1.0),
+            hip_height_m: target.hip_height_m + self.hip_height_delta * d,
+            trunk_pitch_rad: target.trunk_pitch_rad + self.trunk_pitch_delta * d,
+        }
+    }
+}
+
+/// Stateful zero-allocation seating controller driving `SitDown -> SeatedIdle -> StandUp`
+/// with smooth zero-pop inertialization across mid-transition reversals and mid-breath stand-ups.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SeatingState {
     pub phase: SeatingPhase,
     pub sit_duration_s: f32,
     pub stand_duration_s: f32,
+    #[serde(skip)]
+    last_phase: Option<SeatingPhase>,
+    #[serde(skip)]
+    last_sample: Option<SeatingSample>,
+    #[serde(skip)]
+    pending_from_phase: Option<SeatingPhase>,
+    #[serde(skip)]
+    pending_from_sample: Option<SeatingSample>,
+    #[serde(skip)]
+    pending_target_phase: Option<SeatingPhase>,
+    #[serde(skip)]
+    blend_offset: Option<SeatingBlendOffset>,
+    #[serde(skip)]
+    blend_elapsed_s: f32,
+    #[serde(skip)]
+    blend_duration_s: f32,
 }
 
 impl Default for SeatingState {
@@ -701,12 +810,41 @@ impl SeatingState {
             phase: SeatingPhase::SitDown { u: 0.0 },
             sit_duration_s: sanitize_f32(sit_duration_s, 1.10, 0.25, 6.0),
             stand_duration_s: sanitize_f32(stand_duration_s, 1.00, 0.25, 6.0),
+            last_phase: None,
+            last_sample: None,
+            pending_from_phase: None,
+            pending_from_sample: None,
+            pending_target_phase: None,
+            blend_offset: None,
+            blend_elapsed_s: 0.0,
+            blend_duration_s: 0.0,
         }
     }
 
-    /// Initiates or resumes sitting down.
+    #[inline]
+    fn start_crossfade(
+        &mut self,
+        from_phase: SeatingPhase,
+        target_phase: SeatingPhase,
+        duration_s: f32,
+    ) {
+        if self.last_phase == Some(from_phase) && self.last_sample.is_some() {
+            self.pending_from_sample = self.last_sample;
+            self.pending_from_phase = None;
+        } else {
+            self.pending_from_phase = Some(from_phase);
+            self.pending_from_sample = None;
+        }
+        self.pending_target_phase = Some(target_phase);
+        self.blend_offset = None;
+        self.blend_elapsed_s = 0.0;
+        self.blend_duration_s = duration_s;
+    }
+
+    /// Initiates or resumes sitting down, smoothly inertializing when reversing mid-`StandUp`.
     pub fn begin_sit(&mut self) {
-        self.phase = match self.phase {
+        let old_phase = self.phase;
+        self.phase = match old_phase {
             SeatingPhase::SitDown { u } => SeatingPhase::SitDown {
                 u: sanitize_f32(u, 0.0, 0.0, 1.0),
             },
@@ -719,23 +857,39 @@ impl SeatingState {
             },
             SeatingPhase::StandUp { u } => {
                 let u_clamped = sanitize_f32(u, 1.0, 0.0, 1.0);
-                SeatingPhase::SitDown {
-                    u: (1.0 - u_clamped).clamp(0.0, 1.0),
+                let next_phase = SeatingPhase::SitDown {
+                    u: map_reversal_progress(u_clamped),
+                };
+                if u_clamped > 1e-4 && u_clamped < 1.0 - 1e-4 {
+                    self.start_crossfade(old_phase, next_phase, REVERSAL_BLEND_DURATION_S);
                 }
+                next_phase
             }
         };
     }
 
-    /// Initiates standing up from seated idle (or smoothly reverses an in-progress sit-down).
+    /// Initiates standing up from seated idle (smoothly damping active breath/sway) or
+    /// smoothly inertializing an in-progress `SitDown` reversal.
     pub fn begin_stand(&mut self) {
-        self.phase = match self.phase {
+        let old_phase = self.phase;
+        self.phase = match old_phase {
             SeatingPhase::SitDown { u } => {
                 let u_clamped = sanitize_f32(u, 0.0, 0.0, 1.0);
-                SeatingPhase::StandUp {
-                    u: (1.0 - u_clamped).clamp(0.0, 1.0),
+                let next_phase = SeatingPhase::StandUp {
+                    u: map_reversal_progress(u_clamped),
+                };
+                if u_clamped > 1e-4 && u_clamped < 1.0 - 1e-4 {
+                    self.start_crossfade(old_phase, next_phase, REVERSAL_BLEND_DURATION_S);
                 }
+                next_phase
             }
-            SeatingPhase::SeatedIdle { .. } => SeatingPhase::StandUp { u: 0.0 },
+            SeatingPhase::SeatedIdle { t_s } => {
+                let next_phase = SeatingPhase::StandUp { u: 0.0 };
+                if t_s.is_finite() && t_s > 1e-6 {
+                    self.start_crossfade(old_phase, next_phase, BREATH_HANDOFF_BLEND_DURATION_S);
+                }
+                next_phase
+            }
             SeatingPhase::StandUp { u } => SeatingPhase::StandUp {
                 u: sanitize_f32(u, 0.0, 0.0, 1.0),
             },
@@ -758,6 +912,25 @@ impl SeatingState {
         let dt = sanitize_f32(dt_s, 0.0, 0.0, 10.0);
         let sit_dur = sanitize_f32(self.sit_duration_s, 1.10, 0.25, 6.0);
         let stand_dur = sanitize_f32(self.stand_duration_s, 1.00, 0.25, 6.0);
+
+        if self.blend_duration_s > 0.0 {
+            if self.blend_offset.is_none()
+                && let Some(target_phase) = self.pending_target_phase.take()
+            {
+                let from_sample = if let Some(s) = self.pending_from_sample.take() {
+                    Some(s)
+                } else {
+                    self.pending_from_phase
+                        .take()
+                        .map(|fp| sample_seating_held(params, fp, held))
+                };
+                if let Some(from) = from_sample {
+                    let target_0 = sample_seating_held(params, target_phase, held);
+                    self.blend_offset = Some(SeatingBlendOffset::from_samples(&from, &target_0));
+                }
+            }
+            self.blend_elapsed_s += dt;
+        }
 
         self.phase = match self.phase {
             SeatingPhase::SitDown { u } => {
@@ -787,6 +960,28 @@ impl SeatingState {
             }
         };
 
-        sample_seating_held(params, self.phase, held)
+        let target = sample_seating_held(params, self.phase, held);
+        let out = if self.blend_duration_s > 0.0 {
+            if self.blend_elapsed_s >= self.blend_duration_s {
+                self.blend_offset = None;
+                self.pending_from_sample = None;
+                self.pending_from_phase = None;
+                self.pending_target_phase = None;
+                self.blend_elapsed_s = 0.0;
+                self.blend_duration_s = 0.0;
+                target
+            } else if let Some(offset) = self.blend_offset {
+                let decay = 1.0 - smoother(self.blend_elapsed_s, 0.0, self.blend_duration_s);
+                offset.apply(&target, decay)
+            } else {
+                target
+            }
+        } else {
+            target
+        };
+
+        self.last_phase = Some(self.phase);
+        self.last_sample = Some(out);
+        out
     }
 }

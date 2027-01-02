@@ -247,21 +247,22 @@ fn eval_terrain_from_memo(base_pose: &Pose, memo: &SlopeMemo) -> SlopeAdaptSampl
     let mut pose = clean_base;
 
     // 1. Macro pelvis grounding & uphill CoM counter-shift.
-    let min_y = smooth_min(memo.left_y, memo.right_y, 0.008);
-    let max_y = smooth_max(memo.left_y, memo.right_y, 0.008);
-    let diff_y = (max_y - min_y).max(0.0);
+    // Subtract `k_step` from the C∞ step-height norm so flat/equal-height terrain has exact zero
+    // bias, and scale the macro offset by `terrain_act` for C1 continuity across the flat boundary.
+    let k_step = 0.008_f32;
+    let mean_y = 0.5 * (memo.left_y + memo.right_y);
+    let diff_y = ((memo.left_y - memo.right_y).powi(2) + k_step * k_step).sqrt() - k_step;
 
-    let dy_pelvis_raw = (mix(min_y, 0.5 * (memo.left_y + memo.right_y), 0.36) - 0.16 * diff_y)
-        * memo.pelvis_drop_gain;
+    let dy_pelvis_raw = (mean_y - 0.48 * diff_y) * memo.pelvis_drop_gain;
     let dx_pelvis = -0.050 * memo.ground_normal.x * memo.lean_gain;
     let dz_pelvis = -0.055 * memo.ground_normal.z * memo.lean_gain;
 
-    pose.root_pos += Vec3::new(dx_pelvis, dy_pelvis_raw, dz_pelvis);
+    pose.root_pos += Vec3::new(dx_pelvis, dy_pelvis_raw, dz_pelvis) * memo.terrain_act;
 
     // 2. Uphill pelvis/trunk counter-lean distributed across Hips/Spine/Chest/UpperChest +
     //    horizon gaze stabilization on Neck/Head.
-    let dpitch = 0.58 * memo.longitudinal_slope_rad * memo.lean_gain;
-    let droll = -0.42 * memo.lateral_slope_rad * memo.lean_gain;
+    let dpitch = 0.58 * memo.longitudinal_slope_rad * memo.lean_gain * memo.terrain_act;
+    let droll = -0.42 * memo.lateral_slope_rad * memo.lean_gain * memo.terrain_act;
 
     for (joint, frac) in [
         (JointId::Hips, 0.35_f32),
@@ -397,9 +398,22 @@ fn eval_terrain_from_memo(base_pose: &Pose, memo: &SlopeMemo) -> SlopeAdaptSampl
             sanitize_quat(align_quat(base_shin, ankle_solved - knee_new) * wr[lower as usize]);
         let q_foot_new = foot_world_rots[idx];
 
-        pose.set_rot(upper, q_hips.conjugate() * q_upper_new);
-        pose.set_rot(lower, q_upper_new.conjugate() * q_lower_new);
-        pose.set_rot(foot, q_lower_new.conjugate() * q_foot_new);
+        let ik_upper = sanitize_quat(q_hips.conjugate() * q_upper_new);
+        let ik_lower = sanitize_quat(q_upper_new.conjugate() * q_lower_new);
+        let ik_foot = sanitize_quat(q_lower_new.conjugate() * q_foot_new);
+
+        if memo.terrain_act >= 1.0 - 1e-6 {
+            pose.set_rot(upper, ik_upper);
+            pose.set_rot(lower, ik_lower);
+            pose.set_rot(foot, ik_foot);
+        } else {
+            let t = memo.terrain_act;
+            for (joint, target_q) in [(upper, ik_upper), (lower, ik_lower), (foot, ik_foot)] {
+                let base_q = sanitize_quat(clean_base.rot(joint));
+                let aligned = qtime_sign_continuity(base_q, target_q);
+                pose.set_rot(joint, sanitize_quat(base_q.slerp(aligned, t)));
+            }
+        }
         // `Toe` local rotation is preserved from `clean_base`.
     }
 

@@ -128,7 +128,12 @@ fn slice2b_analytical_skills_perform_zero_heap_allocations() {
         black_box(sample_stand_up_held(&seating_params, u, &mut seating_held));
     });
 
-    assert_zero_alloc("SeatingState::step", 1000, |_| {
+    assert_zero_alloc("SeatingState::step", 1000, |i| {
+        if i == 25 {
+            seating_state.begin_stand();
+        } else if i == 35 {
+            seating_state.begin_sit();
+        }
         black_box(seating_state.step(&seating_params, 1.0 / 60.0, &mut seating_held));
     });
 

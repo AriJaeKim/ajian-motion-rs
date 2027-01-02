@@ -13,7 +13,7 @@ use crate::held::{DEFAULT_KEY_WORDS, Held, KeyPacker, SteadyKey};
 use crate::rig::orient_yzx;
 use crate::skills::kin::{
     ArmIkTarget, palm_grip_offset_local, sanitize_f32, sanitize_quat, set_midline_chain,
-    smooth_max, smoother, solve_arm_ik, solve_leg_ik, upper_chest_world_frame,
+    smooth_max, smooth_min, smoother, solve_arm_ik, solve_leg_ik, upper_chest_world_frame,
 };
 use crate::types::{DEFAULT_HIPS_Y_M, JointId, Pose};
 
@@ -62,11 +62,13 @@ pub struct DoorOpenParams {
     pub hand: Side,
     /// Handle world offset `(dx, dy, dz)` from actor ground origin in metres
     /// (default: `(0.16, 1.00, 0.56)`; sanitized to `dx: [-0.75, 0.75]`, `dy: [0.45, 1.75]`,
-    /// `dz: [0.22, 0.95]`).
+    /// `dz: [0.22, 0.75]`). For [`DoorAction::Push`], the effective forward arc is bounded so
+    /// the moving handle stays within the planted-foot reach envelope (`dz + swing_arc <= 1.02 m`).
     pub handle_offset_m: Vec3,
     /// Pull or push traversal (default: [`DoorAction::Pull`]).
     pub action: DoorAction,
-    /// Handle hinge-arc displacement in metres during pull/push (default: `0.22`, clamped `[0.05, 0.42]`).
+    /// Handle hinge-arc displacement in metres during pull/push (default: `0.22`, clamped `[0.05, 0.42]`,
+    /// further capped for [`DoorAction::Push`] to keep `handle.z + swing_arc <= 1.02 m`).
     pub swing_arc_m: f32,
     /// Latch/knob pronation twist angle in radians (default: `0.48`, clamped `[0.0, 1.05]`).
     pub latch_twist_rad: f32,
@@ -138,13 +140,18 @@ impl DoorMemo {
         let handle = Vec3::new(
             sanitize_f32(params.handle_offset_m.x, 0.16 * side, -0.75, 0.75),
             sanitize_f32(params.handle_offset_m.y, 1.00, 0.45, 1.75),
-            sanitize_f32(params.handle_offset_m.z, 0.56, 0.22, 0.95),
+            sanitize_f32(params.handle_offset_m.z, 0.56, 0.22, 0.75),
         );
         let dir = match params.action {
             DoorAction::Pull => -1.0_f32,
             DoorAction::Push => 1.0_f32,
         };
-        let swing_arc = sanitize_f32(params.swing_arc_m, 0.22, 0.05, 0.42);
+        let max_arc = if dir > 0.0 {
+            (1.02 - handle.z).clamp(0.05, 0.42)
+        } else {
+            0.42
+        };
+        let swing_arc = sanitize_f32(params.swing_arc_m, 0.22, 0.05, max_arc);
         let latch_twist = sanitize_f32(params.latch_twist_rad, 0.48, 0.0, 1.05);
         Self {
             side,
@@ -236,31 +243,43 @@ fn eval_door_open_from_memo(memo: &DoorMemo, u_raw: f32) -> DoorSample {
 
     let to_handle = live_handle - memo.sh_rest;
     let reach_dist = (to_handle.length_squared() + 1e-6).sqrt();
-    let stretch = smooth_max(reach_dist - 0.32, 0.0, 0.03);
+    let stretch = smooth_max(reach_dist - 0.30, 0.0, 0.03);
 
-    // Weight transfer: Pull shifts pelvis aft (-Z) as the leaf swings inward; Push drives
-    // pelvis forward (+Z) into the door so the reaching arm tracks the full forward arc.
+    // Weight transfer: Pull leans forward to latch distant handles at swing=0 then shifts pelvis
+    // aft (-Z) as the leaf swings inward; Push drives pelvis forward (+Z) smoothly along the
+    // full hinge arc (including wide 0.42 m pushes) without hard clamp kinks.
     let pelvis_z_pull_push = if dir < 0.0 {
-        (-0.085 * swing + 0.075 * stretch * (1.0 - 0.75 * swing)) * env
+        (-0.095 * swing + 0.36 * stretch * (1.0 - 0.65 * swing)) * env
     } else {
-        (0.105 * swing + 0.14 * stretch) * env
+        (0.08 * swing + 0.46 * stretch) * env
     };
-    let pelvis_z = pelvis_z_pull_push.clamp(-0.12, 0.16);
-    let pelvis_x = (0.14 * live_handle.x).clamp(-0.07, 0.07) * env;
+    let pelvis_z = smooth_max(smooth_min(pelvis_z_pull_push, 0.29, 0.025), -0.13, 0.02);
+    let pelvis_x = smooth_max(smooth_min(0.14 * live_handle.x, 0.07, 0.015), -0.07, 0.015) * env;
     // Slight knee-unlock drop scales with pelvis horizontal shift so planted ankles stay
     // strictly inside leg reach with zero horizontal drift.
     let pelvis_y = DEFAULT_HIPS_Y_M
-        - (0.036 + 0.12 * smooth_max(0.85 - live_handle.y, 0.0, 0.04) + 0.45 * pelvis_z * pelvis_z)
+        - (0.036 + 0.14 * smooth_max(0.85 - live_handle.y, 0.0, 0.04) + 0.75 * pelvis_z * pelvis_z)
             * env;
 
-    let raw_pitch =
-        (0.48 * stretch + 0.22 * (1.05 - live_handle.y) + dir * 0.12 * swing).clamp(-0.18, 0.62);
+    let raw_pitch = smooth_max(
+        smooth_min(
+            0.95 * stretch + 0.25 * (1.05 - live_handle.y) + dir * 0.14 * swing,
+            0.88,
+            0.06,
+        ),
+        -0.18,
+        0.04,
+    );
     let trunk_pitch = raw_pitch * env;
     let handle_az = live_handle.x.atan2(live_handle.z.max(0.15));
-    let raw_yaw = (-s * (0.32 * stretch + 0.14) + 0.34 * handle_az).clamp(-0.68, 0.68);
+    let raw_yaw = smooth_max(
+        smooth_min(-s * (0.48 * stretch + 0.16) + 0.34 * handle_az, 0.68, 0.05),
+        -0.68,
+        0.05,
+    );
     let trunk_yaw = raw_yaw * env;
 
-    let hip_pitch = 0.42 * trunk_pitch;
+    let hip_pitch = 0.46 * trunk_pitch;
     let hip_yaw = 0.35 * trunk_yaw;
     let hip_roll = -0.05 * s * swing * env;
 
@@ -437,27 +456,32 @@ impl PickupMemo {
             sanitize_f32(params.object_offset_m.z, 0.40, 0.12, 0.95),
         );
 
-        let low_w = 1.0 - smoother(obj.y, 0.05, 0.78);
-        let high_w = smoother(obj.y, 1.30, 1.85);
+        let low_w = 1.0 - smoother(obj.y, 0.0, 0.85);
+        let high_w = smoother(obj.y, 1.32, 1.76);
+        let tiptoe_extra = smoother(obj.y, 1.66, 1.85);
         let mid_stoop_w = (1.0 - low_w) * (1.0 - high_w);
 
         let horiz_dist = (obj.x * obj.x + obj.z * obj.z + 1e-4).sqrt();
-        let fwd_stretch = smooth_max(horiz_dist - 0.32, 0.0, 0.03);
+        let fwd_stretch = smooth_max(horiz_dist - 0.30, 0.0, 0.03);
 
-        // Deep crouch for floor objects (`~0.55 m` drop so a 0.44 m arm reaches y = 0.06 m
-        // cleanly without shortfall), shallow knee unlock for table height (`< 0.04 m`),
-        // and tiptoe heel rise for high shelves (`y > 1.35 m`).
-        let squat_amp = (0.55 * low_w + 0.06 * fwd_stretch * (1.0 - high_w)).clamp(0.0, 0.58);
-        let hip_z_amp = (-0.025 * low_w + 0.26 * fwd_stretch + 0.04 * mid_stoop_w + 0.04 * high_w)
-            .clamp(-0.08, 0.16);
+        // Smooth C∞ vertical reach-deficit coupling across the entire y in [0.0, 1.85] m sweep:
+        // deep crouch at floor y = 0.0 (~0.62 m drop), proportional knee-bend + stoop through
+        // mid-low heights (0.40..0.75 m), shallow knee unlock at table height (0.85 m, < 0.08 m),
+        // and tiptoe reach on high shelves (y > 1.35 m up to y = 1.85 m).
+        let crouch_need = smooth_max(0.84 - obj.y, 0.0, 0.055);
+        let stoop_need = smooth_max(1.06 - obj.y, 0.0, 0.09);
+
+        let squat_amp = (0.72 * crouch_need + 0.06 * fwd_stretch * (1.0 - high_w)).clamp(0.0, 0.63);
+        let hip_z_amp = (-0.02 * low_w
+            + 0.38 * fwd_stretch
+            + 0.05 * mid_stoop_w
+            + 0.14 * high_w
+            + 0.06 * tiptoe_extra)
+            .clamp(-0.06, 0.24);
         let hip_x_amp = (0.16 * obj.x).clamp(-0.08, 0.08);
 
-        let trunk_pitch_amp = (1.36 * low_w + 0.68 * fwd_stretch + 0.30 * mid_stoop_w
-            - 0.10 * high_w)
-            .clamp(-0.14, 1.45);
-        let hip_pitch_amp = (0.72 * low_w + 0.36 * fwd_stretch + 0.14 * mid_stoop_w
-            - 0.04 * high_w)
-            .clamp(-0.10, 0.78);
+        let trunk_pitch_amp = (1.30 * stoop_need + 0.78 * fwd_stretch).clamp(-0.06, 1.48);
+        let hip_pitch_amp = (0.58 * trunk_pitch_amp).clamp(-0.05, 0.88);
 
         let az = obj.x.atan2(obj.z.max(0.12));
         let trunk_yaw_amp = if params.two_handed {
@@ -489,10 +513,10 @@ impl PickupMemo {
 
 #[inline]
 fn pickup_hand_pitch(target_y: f32) -> f32 {
-    // Smoothly transitions from downward floor grip (~ -0.06 rad) through forward table grip
-    // (~ -0.40 rad) to upward high-shelf grip (~ -2.0 rad).
-    let rel_y = target_y - 1.25;
-    -1.15 - 1.10 * (rel_y / 0.45).tanh()
+    // Smoothly transitions from downward floor grip (~ -0.01 rad) through forward table grip
+    // (~ -0.52 rad) to upward high-shelf grip (~ -2.61 rad).
+    let rel_y = target_y - 1.15;
+    -1.35 - 1.35 * (rel_y / 0.42).tanh()
 }
 
 #[inline]
@@ -513,8 +537,11 @@ fn eval_pickup_reach_from_memo(memo: &PickupMemo, u_raw: f32) -> PickupSample {
     };
 
     let squat_depth = memo.squat_amp * bell;
-    let heel_rise = 0.036 * memo.high_w * bell;
-    let hip_y = DEFAULT_HIPS_Y_M - squat_depth + 0.85 * heel_rise - 0.015 * carry_tail;
+    let tiptoe_extra = smoother(memo.obj.y, 1.66, 1.85);
+    let heel_rise = (0.008 * memo.high_w + 0.024 * tiptoe_extra) * bell;
+    let hip_y = DEFAULT_HIPS_Y_M - squat_depth
+        + (0.038 * memo.high_w + 0.034 * tiptoe_extra) * bell
+        - 0.015 * carry_tail;
     let hip_z = memo.hip_z_amp * bell;
     let hip_x = memo.hip_x_amp * bell;
 
@@ -540,8 +567,8 @@ fn eval_pickup_reach_from_memo(memo: &PickupMemo, u_raw: f32) -> PickupSample {
 
     // Fixed planted feet (constant XZ across u) with outward knee splay on low squats and
     // plantarflexed tiptoe heel rise on high shelves.
-    let foot_pitch = 0.26 * memo.high_w * bell;
-    let toe_pitch = -0.26 * memo.high_w * bell;
+    let foot_pitch = (0.64 * memo.high_w + 0.28 * tiptoe_extra) * bell;
+    let toe_pitch = -foot_pitch;
     let pole_outward_x = 0.14 + 0.34 * memo.low_w * bell + 0.05 * memo.mid_stoop_w * bell;
 
     for leg_side in [-1.0_f32, 1.0_f32] {

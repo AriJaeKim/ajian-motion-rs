@@ -27,11 +27,15 @@ use crate::types::{JointId, Pose};
 /// Climber pelvis anchor height in body-centered ladder space (metres).
 const LADDER_HIPS_Y_M: f32 = 0.87;
 
-/// Nominal midpoint along the ladder axis for foot rung placement (metres).
-const FOOT_RUNG_CENTER_M: f32 = 0.38;
+/// Midpoint along the ladder axis between foot and hand rung centers (metres).
+const LADDER_MID_RUNG_Y_M: f32 = 0.835;
 
-/// Nominal midpoint along the ladder axis for hand rung placement (metres).
-const HAND_RUNG_CENTER_M: f32 = 1.32;
+/// Nominal vertical hand-to-foot span quantized to an exact integer multiple `k * S` (metres).
+const TARGET_HAND_FOOT_SPAN_M: f32 = 0.94;
+
+/// Phase lag applied to hands relative to feet so hands trail feet slightly while still gripping
+/// the exact same discrete rung lattice via phase-lag compensation in `r_rel`.
+const HAND_PHASE_LAG: f32 = 0.04;
 
 /// Four-limb climbing gait coordination pattern.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -105,7 +109,7 @@ pub struct LadderSample {
     /// Periodic 22-joint body-centered pose (`phase` in `[0, 1)` is 1-periodic & C1 continuous).
     pub pose: Pose,
     /// Cumulative world displacement over `phase` within the current 2-rung cycle
-    /// (`e_lad * (activity * dir * 2 * rung_spacing_m * phase_wrapped)`).
+    /// (`e_lad * (dir * 2 * rung_spacing_m * phase_wrapped)` when climbing, `Vec3::ZERO` when static).
     pub cycle_displacement_m: Vec3,
     /// Total displacement of one complete `phase: 0 -> 1` cycle (2 rungs).
     pub full_cycle_delta_m: Vec3,
@@ -120,13 +124,16 @@ pub struct LadderSample {
 #[derive(Debug, Clone, Copy)]
 pub struct LadderMemo {
     rung_spacing: f32,
+    foot_rung_center: f32,
+    hand_rung_center: f32,
     ladder_width: f32,
     ladder_z: f32,
     pitch_rad: f32,
     e_lad: Vec3,
     n_lad: Vec3,
     dir_sign: f32,
-    activity: f32,
+    is_static: bool,
+    sway_activity: f32,
     lead_sign: f32,
     coordination: LadderCoordination,
     left_lead: bool,
@@ -135,7 +142,8 @@ pub struct LadderMemo {
 }
 
 impl LadderMemo {
-    /// Precomputes sanitized ladder geometry, unit frame axes, and the static 4-limb hold pose.
+    /// Precomputes sanitized ladder geometry, exact discrete rung centers (`hand - foot = k * S`),
+    /// unit frame axes, and the static 4-limb hold pose.
     pub fn new(params: &LadderParams) -> Self {
         let rung_spacing = sanitize_f32(params.rung_spacing_m, 0.30, 0.20, 0.42);
         let ladder_width = sanitize_f32(params.ladder_width_m, 0.36, 0.24, 0.54);
@@ -143,23 +151,42 @@ impl LadderMemo {
         let pitch_rad = sanitize_f32(params.pitch_rad, 0.06, -0.08, 0.42);
         let speed = sanitize_f32(params.climb_speed_mps, 0.60, -1.50, 1.50);
 
+        let hand_rung_steps = (TARGET_HAND_FOOT_SPAN_M / rung_spacing).round().max(2.0);
+        let span = hand_rung_steps * rung_spacing;
+        let foot_rung_center = LADDER_MID_RUNG_Y_M - 0.5 * span;
+        let hand_rung_center = foot_rung_center + span;
+
         let (sin_p, cos_p) = pitch_rad.sin_cos();
         let e_lad = Vec3::new(0.0, cos_p, sin_p);
         let n_lad = Vec3::new(0.0, sin_p, -cos_p);
         let dir_sign = if speed >= 0.0 { 1.0_f32 } else { -1.0_f32 };
-        let activity = smoother(speed.abs(), 0.0, 0.12);
+        let is_static = speed.abs() <= 1e-6;
+        // Speed modulates phase rate externally, never rung spacing: any non-zero climb advances
+        // an exact 2-rung displacement per cycle so slow climbs still grip discrete rungs.
+        let sway_activity = if is_static {
+            0.0
+        } else {
+            smoother(speed.abs(), 0.0, 0.12)
+        };
         let lead_sign = if params.left_lead { 1.0_f32 } else { -1.0_f32 };
-        let full_cycle_delta_m = e_lad * (activity * dir_sign * 2.0 * rung_spacing);
+        let full_cycle_delta_m = if is_static {
+            Vec3::ZERO
+        } else {
+            e_lad * (dir_sign * 2.0 * rung_spacing)
+        };
 
         let mut memo = Self {
             rung_spacing,
+            foot_rung_center,
+            hand_rung_center,
             ladder_width,
             ladder_z,
             pitch_rad,
             e_lad,
             n_lad,
             dir_sign,
-            activity,
+            is_static,
+            sway_activity,
             lead_sign,
             coordination: params.coordination,
             left_lead: params.left_lead,
@@ -167,7 +194,7 @@ impl LadderMemo {
             base_hold_pose: Pose::default(),
         };
 
-        if activity <= 1e-6 {
+        if is_static {
             memo.base_hold_pose = eval_ladder_pose_raw(&memo, 0.0).0;
         }
         memo
@@ -179,29 +206,34 @@ impl LadderMemo {
 #[inline]
 fn eval_ladder_pose_raw(memo: &LadderMemo, p: f32) -> (Pose, [f32; 4]) {
     let phi = p * TAU;
-    let a = memo.activity;
+    let m = if memo.is_static { 0.0_f32 } else { 1.0_f32 };
+    let sway_a = memo.sway_activity;
     let sigma = memo.dir_sign;
     let two_s = 2.0 * memo.rung_spacing;
 
+    // Compensate body-to-ladder Z and trunk pitch for deeper/tilted ladders so both upper
+    // and lower rungs remain comfortably inside arm and leg IK reach with zero slip.
+    let z_bias = ((memo.ladder_z - 0.28) * 0.78 + memo.pitch_rad * 0.16).clamp(-0.04, 0.22);
+
     // Pelvis sway and fore-aft breathing synchronized to the 2-rung cycle.
-    let x_hips = memo.lead_sign * 0.022 * phi.sin() * a;
-    let y_hips = LADDER_HIPS_Y_M + 0.010 * (2.0 * phi).cos() * a;
-    let z_hips = 0.012 * (2.0 * phi).cos() * a;
+    let x_hips = memo.lead_sign * 0.022 * phi.sin() * sway_a;
+    let y_hips = LADDER_HIPS_Y_M + 0.010 * (2.0 * phi).cos() * sway_a;
+    let z_hips = z_bias + 0.012 * (2.0 * phi).cos() * sway_a;
 
-    let hip_pitch = memo.pitch_rad * 0.5 + 0.04;
-    let hip_yaw = -memo.lead_sign * 0.055 * phi.cos() * a;
-    let hip_roll = memo.lead_sign * 0.040 * phi.sin() * a;
+    let hip_pitch = memo.pitch_rad * 0.80 + 0.04;
+    let hip_yaw = -memo.lead_sign * 0.055 * phi.cos() * sway_a;
+    let hip_roll = memo.lead_sign * 0.040 * phi.sin() * sway_a;
 
-    let trunk_pitch = memo.pitch_rad + 0.13;
-    let chest_yaw = memo.lead_sign * 0.045 * phi.cos() * a;
-    let chest_roll = -memo.lead_sign * 0.028 * phi.sin() * a;
+    let trunk_pitch = memo.pitch_rad + 0.16;
+    let chest_yaw = memo.lead_sign * 0.045 * phi.cos() * sway_a;
+    let chest_roll = -memo.lead_sign * 0.028 * phi.sin() * sway_a;
 
     let head_pitch = if sigma > 0.0 {
-        -0.22 * a + memo.pitch_rad * 0.3
+        -0.22 * sway_a + memo.pitch_rad * 0.3
     } else {
-        0.20 * a + memo.pitch_rad * 0.3
+        0.20 * sway_a + memo.pitch_rad * 0.3
     };
-    let head_yaw = memo.lead_sign * 0.030 * phi.cos() * a;
+    let head_yaw = memo.lead_sign * 0.030 * phi.cos() * sway_a;
 
     let mut pose = Pose {
         root_pos: Vec3::new(x_hips, y_hips, z_hips),
@@ -216,17 +248,19 @@ fn eval_ladder_pose_raw(memo: &LadderMemo, p: f32) -> (Pose, [f32; 4]) {
     // Phase offsets guarantee >= 2 limbs have contact == 1.0 at every instant:
     // Diagonal: (LF=0.00, RH=0.04) vs (RF=0.50, LH=0.54).
     // Lateral:  (LF=0.00, LH=0.04) vs (RF=0.50, RH=0.54).
+    // Hands add `+ HAND_PHASE_LAG` inside `r_rel` so `HAND_PHASE_LAG` cancels out identically
+    // in world space, placing all 4 limbs on the exact same discrete rung lattice.
     let lead_shift = if memo.left_lead { 0.0_f32 } else { 0.5_f32 };
     let lf_off = lead_shift;
     let rf_off = (0.5 + lead_shift).rem_euclid(1.0);
     let (lh_off, rh_off) = match memo.coordination {
         LadderCoordination::Diagonal => (
-            (0.54 + lead_shift).rem_euclid(1.0),
-            (0.04 + lead_shift).rem_euclid(1.0),
+            (0.5 + HAND_PHASE_LAG + lead_shift).rem_euclid(1.0),
+            (HAND_PHASE_LAG + lead_shift).rem_euclid(1.0),
         ),
         LadderCoordination::Lateral => (
-            (0.04 + lead_shift).rem_euclid(1.0),
-            (0.54 + lead_shift).rem_euclid(1.0),
+            (HAND_PHASE_LAG + lead_shift).rem_euclid(1.0),
+            (0.5 + HAND_PHASE_LAG + lead_shift).rem_euclid(1.0),
         ),
     };
 
@@ -246,21 +280,21 @@ fn eval_ladder_pose_raw(memo: &LadderMemo, p: f32) -> (Pose, [f32; 4]) {
         let u = (p + delta).rem_euclid(1.0);
         let g = smoother(u, 0.56, 0.94);
         let swing_env = ease(u, 0.55, 0.63) * (1.0 - ease(u, 0.87, 0.95));
-        let contact = if a <= 1e-6 {
+        let contact = if memo.is_static {
             1.0
         } else {
-            (1.0 - swing_env * a).clamp(0.0, 1.0)
+            (1.0 - swing_env).clamp(0.0, 1.0)
         };
         foot_contacts[idx] = contact;
 
         // Centered periodic rung coordinate: `-u + g(u) + 0.25` spans `[-0.31, +0.31]`,
         // with exact slope `-1` across the 62% stance window (`g(u) in {0, 1}`).
-        let r_rel = FOOT_RUNG_CENTER_M
-            + a * sigma * two_s * (-u + g + 0.25)
-            + (1.0 - a) * (static_stagger * memo.rung_spacing);
+        let r_rel = memo.foot_rung_center
+            + m * sigma * two_s * (-u + g + 0.25)
+            + (1.0 - m) * (static_stagger * memo.rung_spacing);
 
         let sin_g = (PI * g).sin();
-        let d_perp = 0.088 * a * (sin_g * sin_g);
+        let d_perp = 0.088 * m * (sin_g * sin_g);
 
         // Forefoot rests on the rung, placing the ankle 0.075 m behind the rung centerline.
         let ankle_pos = rung_origin
@@ -270,7 +304,7 @@ fn eval_ladder_pose_raw(memo: &LadderMemo, p: f32) -> (Pose, [f32; 4]) {
 
         // Foot stays level during stance (constant toe offset -> zero ankle height drift),
         // dipping slightly only during swing clearance.
-        let foot_pitch = 0.14 * a * (sin_g * sin_g);
+        let foot_pitch = 0.14 * m * (sin_g * sin_g);
 
         solve_leg_ik(
             &mut pose,
@@ -299,19 +333,19 @@ fn eval_ladder_pose_raw(memo: &LadderMemo, p: f32) -> (Pose, [f32; 4]) {
         let u = (p + delta).rem_euclid(1.0);
         let g = smoother(u, 0.56, 0.94);
         let swing_env = ease(u, 0.55, 0.63) * (1.0 - ease(u, 0.87, 0.95));
-        let contact = if a <= 1e-6 {
+        let contact = if memo.is_static {
             1.0
         } else {
-            (1.0 - swing_env * a).clamp(0.0, 1.0)
+            (1.0 - swing_env).clamp(0.0, 1.0)
         };
         hand_contacts[idx] = contact;
 
-        let r_rel = HAND_RUNG_CENTER_M
-            + a * sigma * two_s * (-u + g + 0.25)
-            + (1.0 - a) * (static_stagger * memo.rung_spacing);
+        let r_rel = memo.hand_rung_center
+            + m * sigma * two_s * (-u + g + 0.25 + HAND_PHASE_LAG)
+            + (1.0 - m) * (static_stagger * memo.rung_spacing);
 
         let sin_g = (PI * g).sin();
-        let d_perp = 0.088 * a * (sin_g * sin_g);
+        let d_perp = 0.088 * m * (sin_g * sin_g);
 
         let grip_pos = rung_origin
             + memo.e_lad * (r_rel - LADDER_HIPS_Y_M)
@@ -357,7 +391,7 @@ fn eval_ladder_from_memo(memo: &LadderMemo, phase: f32) -> LadderSample {
         0.0
     };
 
-    let (pose, contacts) = if memo.activity <= 1e-6 {
+    let (pose, contacts) = if memo.is_static {
         (memo.base_hold_pose, [1.0, 1.0, 1.0, 1.0])
     } else {
         eval_ladder_pose_raw(memo, p)
