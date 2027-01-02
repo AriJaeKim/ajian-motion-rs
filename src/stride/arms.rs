@@ -8,6 +8,7 @@ use super::{
     weights::table,
 };
 use crate::digits::bone;
+use crate::types::Detail;
 use glam::{DMat3, DQuat as Q, DVec3 as V};
 use std::f64::consts::TAU;
 fn ray(p: f64, x: f64) -> V {
@@ -153,10 +154,11 @@ fn features(a: &[Step], i: usize, sign: f64, f: &[[f64; 9]]) -> [f64; 38] {
         ua * upper,
     ]
 }
-pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64]) {
+pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64], detail: Detail) {
     let n = a.len();
     let running = a.iter().any(|s| s.run > 0.);
     let sprint = a.iter().any(|s| s.power > 0.);
+    let with_digits = detail.includes_digits();
     for (j, k, sign, start) in [(6, 25, -1., 65), (25, 43, 1., 72)] {
         let drift = rng.series(t, 0.89, 0.018 * 0.85, 0.);
         let l = bone(j + 1).1.length();
@@ -255,7 +257,7 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
             }
         }
         let mut lower = vec![V::ZERO; n];
-        let mut grip = vec![0.; n];
+        let mut grip = if with_digits { vec![0.; n] } else { Vec::new() };
         for (i, (s, q)) in a.iter().zip(world.iter_mut()).enumerate() {
             let [u, b, x, y] = dirs[i];
             let r = s.run;
@@ -286,10 +288,12 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
                 * Q::from_scaled_axis(along * (-sign * twist))
                 * align(rel * palm, along)
                 * rel;
-            grip[i] = 0.342
-                + 0.482 * r
-                + 0.028 * sign * (0.5 + 1.45 * t[i]).sin() * 0.85
-                + 0.037 * u.sin();
+            if with_digits {
+                grip[i] = 0.342
+                    + 0.482 * r
+                    + 0.028 * sign * (0.5 + 1.45 * t[i]).sin() * 0.85
+                    + 0.037 * u.sin();
+            }
             let top = local * top;
             let low = local * low;
             lower[i] = low;
@@ -344,20 +348,22 @@ pub(super) fn apply(a: &[Step], world: &mut [[Q; 51]], rng: &mut Noise, t: &[f64
                 (s.run * (1. - s.change.arm_idle) * (1. - s.change.arm_rest)).clamp(0., 1.);
             q[j + 1] = q[j + 1].slerp(arm, amount);
             q[w] = q[w].slerp(rot, amount);
-            let mean = smooth(i, n, 0.24 * HZ, |j| values[j][6]);
-            let target = mix(
-                mean * 0.7 + curl * 0.3 + 0.104 + 0.13 * ease(s.pace, 2.5, 5.25),
-                0.51 * curl + 0.137,
-                s.power,
-            );
-            digits(
-                q,
-                w,
-                sign,
-                grip[i],
-                limit(target, if sprint { 0.24 } else { 0.31 }, 1.06, 0.056),
-                amount,
-            );
+            if with_digits {
+                let mean = smooth(i, n, 0.24 * HZ, |j| values[j][6]);
+                let target = mix(
+                    mean * 0.7 + curl * 0.3 + 0.104 + 0.13 * ease(s.pace, 2.5, 5.25),
+                    0.51 * curl + 0.137,
+                    s.power,
+                );
+                digits(
+                    q,
+                    w,
+                    sign,
+                    grip[i],
+                    limit(target, if sprint { 0.24 } else { 0.31 }, 1.06, 0.056),
+                    amount,
+                );
+            }
         }
     }
 }

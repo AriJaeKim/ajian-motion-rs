@@ -6,7 +6,8 @@ use super::{
     phase::*,
     timeline::{Step, grad},
 };
-use crate::digits::{Pose51, bone};
+use crate::digits::{BODY_PACKED_INDICES, Pose51, bone};
+use crate::types::Detail;
 use glam::{DQuat as Q, DVec3 as V, EulerRot};
 use std::f64::consts::TAU;
 pub(super) fn xyz(x: f64, y: f64, z: f64) -> Q {
@@ -118,6 +119,7 @@ pub(super) fn render(
     rng: &mut Noise,
     t: &[f64],
     schedule: Option<&super::course::Schedule>,
+    detail: Detail,
 ) -> Result<Vec<Pose51>, &'static str> {
     let mut world = vec![[Q::IDENTITY; 51]; a.len()];
     feet::solve(a, &mut world, schedule);
@@ -127,30 +129,56 @@ pub(super) fn render(
             super::changes::response(s, q);
         }
     }
-    arms::apply(a, &mut world, rng, t);
+    arms::apply(a, &mut world, rng, t, detail);
     let mut last = [Q::IDENTITY; 51];
-    let mut poses: Vec<_> = a
-        .iter()
-        .zip(world)
-        .map(|(s, q)| Pose51 {
-            root_pos: s.root,
-            rotations: std::array::from_fn(|j| {
-                let mut v = if j == 0 {
-                    q[j]
-                } else {
-                    q[bone(j).0].inverse() * q[j]
+    let mut poses: Vec<_> = match detail {
+        Detail::Full => a
+            .iter()
+            .zip(world)
+            .map(|(s, q)| Pose51 {
+                root_pos: s.root,
+                rotations: std::array::from_fn(|j| {
+                    let mut v = if j == 0 {
+                        q[j]
+                    } else {
+                        q[bone(j).0].inverse() * q[j]
+                    }
+                    .normalize();
+                    if v.dot(last[j]) < 0. {
+                        v = -v
+                    }
+                    last[j] = v;
+                    v
+                }),
+            })
+            .collect(),
+        Detail::Body => a
+            .iter()
+            .zip(world)
+            .map(|(s, q)| {
+                let mut rotations = [Q::IDENTITY; 51];
+                for &j in &BODY_PACKED_INDICES {
+                    let mut v = if j == 0 {
+                        q[j]
+                    } else {
+                        q[bone(j).0].inverse() * q[j]
+                    }
+                    .normalize();
+                    if v.dot(last[j]) < 0. {
+                        v = -v
+                    }
+                    last[j] = v;
+                    rotations[j] = v;
                 }
-                .normalize();
-                if v.dot(last[j]) < 0. {
-                    v = -v
+                Pose51 {
+                    root_pos: s.root,
+                    rotations,
                 }
-                last[j] = v;
-                v
-            }),
-        })
-        .collect();
+            })
+            .collect(),
+    };
     if a.iter().any(|s| s.power > 0.) {
-        balance::flight(a, &mut poses)?;
+        balance::flight(a, &mut poses, detail)?;
     }
     Ok(poses)
 }
